@@ -4,6 +4,7 @@
 use super::{provision, MachineRuntime, Power};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 /// Boat deletes a stopped sandbox's disk this long after the stop; saving from it then could
@@ -14,6 +15,56 @@ const KEEP_ALIVE_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(12);
 const SAVE_RETRY: Duration = Duration::from_secs(10 * 60);
 /// Saves failing this long since the first: the user is told, and it is tried on.
 const SAVE_WARN: Duration = Duration::from_secs(60 * 60);
+
+/// Boat resumes a sandbox only while its disk is this much smaller than the machine's: 76.0 GB
+/// of 84.2, by its own refusal. Nothing stops an awake one from growing past that.
+const RESUMABLE: f64 = 0.9;
+
+/// A machine's disk as its watchdog sees it, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct DiskUse {
+    pub used: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskLevel {
+    #[default]
+    Ok,
+    High,
+    /// One more build away from never waking again.
+    Critical,
+}
+
+/// Whole GB, so it changes rarely.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskView {
+    pub used_gb: u64,
+    /// Past this it can't wake again.
+    pub limit_gb: u64,
+    pub level: DiskLevel,
+}
+
+impl DiskUse {
+    fn limit(self) -> f64 {
+        self.total as f64 * RESUMABLE
+    }
+
+    fn level(self) -> DiskLevel {
+        match self.used as f64 / self.limit().max(1.0) {
+            s if s >= 0.95 => DiskLevel::Critical,
+            s if s >= 0.85 => DiskLevel::High,
+            _ => DiskLevel::Ok,
+        }
+    }
+
+    pub fn view(self) -> DiskView {
+        let gb = |bytes: f64| (bytes / 1e9).round() as u64;
+        DiskView { used_gb: gb(self.used as f64), limit_gb: gb(self.limit()), level: self.level() }
+    }
+}
 
 /// Saves failing since `since` with no success between, the last at `last`.
 pub(super) struct SaveFailure {
@@ -75,6 +126,24 @@ impl MachineRuntime {
         self.shared.saving.lock().unwrap().remove(&sandbox);
     }
 
+    /// Tells the user once each time the disk gets another level fuller: asleep, it is too late.
+    pub(super) fn warn_disk(&self, disk: DiskUse) {
+        let DiskView { used_gb, limit_gb, level } = disk.view();
+        let told = std::mem::replace(&mut *self.disk_told.lock().unwrap(), level);
+        if level <= told {
+            return;
+        }
+        let name = self.record().name;
+        let title = match level {
+            DiskLevel::Critical => format!("{name} may not wake again: its disk is almost full"),
+            _ => format!("{name}'s disk is filling up"),
+        };
+        self.shared.notify(
+            title,
+            format!("{used_gb} of {limit_gb} GB. Past that, Boat can't wake it. Free space while it is awake: build folders and caches first."),
+        );
+    }
+
     pub(super) fn needs_keep_alive(&self) -> bool {
         self.power() == Power::Stopped
             && self.stopped_at.lock().unwrap().is_some_and(|t| Utc::now() - t > KEEP_ALIVE_AFTER)
@@ -106,5 +175,21 @@ impl MachineRuntime {
             tracing::warn!("deleting {}'s expired sandbox {}: {e:#}", record.id, record.sandbox_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_is_measured_against_what_boat_can_resume() {
+        // A default machine's.
+        let disk = |used_gb: u64| DiskUse { used: used_gb * 1_000_000_000, total: 84_204_138_496 };
+        assert_eq!(disk(27).view(), DiskView { used_gb: 27, limit_gb: 76, level: DiskLevel::Ok });
+        assert_eq!(disk(65).level(), DiskLevel::High);
+        assert_eq!(disk(73).level(), DiskLevel::Critical);
+        assert!(DiskLevel::Critical > DiskLevel::High && DiskLevel::High > DiskLevel::Ok);
+        assert_eq!(DiskUse { used: 0, total: 0 }.level(), DiskLevel::Ok);
     }
 }

@@ -454,3 +454,27 @@ button.row-name {
     opacity: 0.45;
   }
 }
+
+/* connections */
+.connection {
+  flex-wrap: wrap;
+  row-gap: 3px;
+  padding: 4px 0;
+}
+.connection > .line-main {
+  line-height: 26px;
+}
+.connection-via {
+  margin-left: 8px;
+}
+.connection-note {
+  flex-basis: 100%;
+  padding-bottom: 5px;
+  font: 400 11px/1.4 var(--font-mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.connection-note.is-danger,
+.glance-disk.is-critical {
+  color: var(--danger);
+}

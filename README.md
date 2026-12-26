@@ -18,6 +18,7 @@ Chat in T3 Code as usual. A message to a sleeping machine wakes it; running work
 - Add projects the way T3 Code's "Add to another machine" does, `.env` files included
 - Sign Claude Code or Codex in on a machine with their own login
 - T3 Connect, to reach a machine from your phone or browser
+- One list per machine of what is connected (T3 Code, your agents, Claude and Codex, your phone) and what to do about the rest
 - Cost per machine, today and this month
 - An MCP server, so agents on your computer can manage machines
 
@@ -52,7 +53,7 @@ Please build and install t3boat (https://github.com/paukraft/t3boat) on my compu
 ## Usage
 
 1. Click the boat in the menu bar and create a machine.
-2. Accept the new backend in T3 Code.
+2. T3 Code asks to add a backend at `http://localhost:…`. That is your machine: confirm it.
 3. Work in T3 Code as usual. Push or open a PR from the machine.
 
 To let Claude Code or Codex on your computer manage machines, click "Add" next to them in t3boat's settings.
@@ -63,6 +64,8 @@ To let Claude Code or Codex on your computer manage machines, click "Add" next t
 bun run dev           # website (apps/web)
 bun run dev:desktop   # menu bar app (apps/desktop, Tauri)
 ```
+
+`apps/desktop/scripts/check-t3.sh [version]` runs a T3 Code release and tells whether t3boat can still read it.
 
 Architecture: [apps/desktop/docs/architecture.md](apps/desktop/docs/architecture.md).
 

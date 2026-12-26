@@ -153,12 +153,21 @@
   padding: 2px 4px;
   font-size: 11.5px;
 }
-.row-note.is-danger {
+/* these say what to do or what went wrong: shown whole */
+.row-note.is-danger,
+.row-note.is-asked {
   flex-wrap: wrap;
   gap: 6px 4px;
+}
+.row-note.is-danger .btn-link,
+.row-note.is-asked .btn-link {
+  padding-left: 0;
+}
+.row-note.is-danger {
   color: var(--danger);
 }
-.row-note.is-danger .row-note-text {
+.row-note.is-danger .row-note-text,
+.row-note.is-asked .row-note-text {
   flex-basis: 100%;
   white-space: normal;
 }
@@ -239,4 +248,40 @@
 }
 .empty .btn-lg {
   margin-top: 8px;
+}
+
+/* ── notices ─────────────────────────────────────────── */
+
+.notices {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.notice {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.notice-title {
+  font-weight: 560;
+}
+.notice.is-danger .notice-title {
+  color: var(--danger);
+}
+.notice-text {
+  font: 400 11px/1.4 var(--font-mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.notice-actions {
+  display: flex;
+  gap: 12px;
+}
+.notice-actions .btn-link {
+  padding: 2px 0;
+  font-size: 11.5px;
 }

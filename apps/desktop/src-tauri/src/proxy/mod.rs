@@ -132,10 +132,12 @@ async fn descriptor(State(m): M) -> Response {
 async fn oauth_token(State(m): M, Form(form): Form<HashMap<String, String>>) -> Response {
     let code = form.get("subject_token").map(String::as_str).unwrap_or_default();
     if !m.auth.redeem_pairing_code(code) {
+        tracing::warn!("T3 Code tried to add {} with a code that expired or was used", m.id());
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
     }
     let token = auth::random_token();
     m.update_record(|r| r.client_tokens.push(token.clone()));
+    m.set_asked(false);
     let session = m.cache.lock().unwrap().auth_session.clone().unwrap_or_default();
     let scope = session
         .get("scopes")

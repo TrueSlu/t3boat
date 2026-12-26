@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMachineDetails, useLatestThread } from "../api";
-import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, Size } from "../types";
+import type { MachineDetails as Details, LocalProject, MachineView, Size } from "../types";
 import {
   ACTIONS,
   autoSleep,
@@ -8,8 +8,7 @@ import {
   hourly,
   STAY_AWAKE,
   keepAwake,
-  canCancelLogin,
-  loginStep,
+  diskText,
   machineKey,
   money,
   powerAction,
@@ -19,15 +18,13 @@ import {
   resizeTo,
   seedOf,
   shortDate,
-  signInTo,
   sizeOf,
   timeLeft,
-  TURN_ON_CONNECT,
   type Action,
   type LoginAction,
 } from "../machine";
-import { AgentName } from "./AgentLogos";
 import { BoatIcon } from "./BoatIcon";
+import { Connections } from "./Connections";
 import { DeleteErrorNote, Dots, useArmed, useDetail, useEscape, useSecsLeft } from "./common";
 import { Icon } from "./Icons";
 import { ProjectPicker } from "./ProjectPicker";
@@ -70,7 +67,7 @@ export function MachineDetails({
   const busy = !!pending;
   const gone = m.state === "missing";
   const latestThread = useLatestThread(m.id);
-  const primary = primaryAction(m) ?? (m.paired ? openIn(latestThread) : ACTIONS.pair);
+  const primary: Action = primaryAction(m) ?? (m.asked ? ACTIONS.answer : m.paired ? openIn(latestThread) : ACTIONS.pair);
   const [primaryArmed, armPrimary] = useArmed();
 
   const runPrimary = () =>
@@ -82,8 +79,11 @@ export function MachineDetails({
       <div className="view-body details-body">
         <Glance m={m} size={sizeOf(sizes, m.size)} d={d} />
         {gone ? null : <Power m={m} busy={busy} onAction={onAction} />}
-        <Agents m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
-        <Connect m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+        {gone ? null : (
+          <Section title="connections">
+            <Connections m={m} busy={busy} onAction={onAction} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+          </Section>
+        )}
         <Projects m={m} pickProject={pickProject} onAddProject={onAddProject} />
         <MachineMore
           m={m}
@@ -127,7 +127,7 @@ export function MachineDetails({
           ) : (
             <>
               {primary.label}
-              {primary.cmd === "open_machine" && !primary.solid ? <Icon name="open" size={10} /> : null}
+              {(primary.cmd === "open_machine" || primary.cmd === "open_t3") && !primary.solid ? <Icon name="open" size={10} /> : null}
             </>
           )}
         </button>
@@ -161,6 +161,7 @@ function Glance({ m, size, d }: { m: MachineView; size: Size | undefined; d: Det
                 <span className="glance-rate">{hourly(size.hourly)}</span>
               </>
             ) : null}
+            {m.disk ? <span className={`glance-disk is-${m.disk.level}`}>{diskText(m.disk)}</span> : null}
           </span>
         </div>
       </div>
@@ -230,19 +231,21 @@ function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction:
       </label>
       <div className="power-row">
         {/* the wake-failure note below has the same action as "Try again" */}
-        {m.wakeError && power === ACTIONS.wake ? null : (
+        {m.wakeError && (m.stuck || power === ACTIONS.wake) ? null : (
           <button className="btn btn-sm btn-quiet" disabled={busy || !power} onClick={() => power && onAction(power)}>
             {(power ?? ACTIONS.sleep).label}
           </button>
         )}
-        {on ? <StayAwake m={m} busy={busy} onAction={onAction} /> : null}
+        {on && !m.stuck ? <StayAwake m={m} busy={busy} onAction={onAction} /> : null}
       </div>
       {m.wakeError ? (
         <div className="row-note is-danger" role="alert">
           <span className="row-note-text">Couldn't wake: {m.wakeError}</span>
-          <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
-            {ACTIONS.retry.label}
-          </button>
+          {m.stuck ? null : (
+            <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
+              {ACTIONS.retry.label}
+            </button>
+          )}
         </div>
       ) : null}
     </Section>
@@ -298,101 +301,6 @@ function StayAwake({ m, busy, onAction }: { m: MachineView; busy: boolean; onAct
   );
 }
 
-interface LoginProps {
-  m: MachineView;
-  /** a tracked action runs for this machine */
-  busy: boolean;
-  onLogin: (l: LoginAction) => void;
-  onCancelLogin: () => void;
-}
-
-/** Where a sign-in is, with a way out: it can wait on a browser tab that was left. */
-function LoginRunning({ login, onCancel }: { login: MachineLogin; onCancel: () => void }) {
-  return (
-    <span className="line-status caption">
-      <Dots /> <span className="line-status-text">{loginStep(login)}</span>
-      {canCancelLogin(login) ? (
-        <button className="btn btn-link" onClick={onCancel}>
-          Cancel
-        </button>
-      ) : null}
-    </span>
-  );
-}
-
-function Agents({ m, busy, onLogin, onCancelLogin }: LoginProps) {
-  const login = m.login;
-  // A running sign-in keeps its row even when the list was cleared meanwhile (T3 upgraded during the wake).
-  const agents =
-    login?.instanceId != null && !m.agents.some((a) => a.instanceId === login.instanceId)
-      ? [...m.agents, { instanceId: login.instanceId, name: login.name, signedIn: false, canSignIn: false }]
-      : m.agents;
-  if (!agents.length) return null;
-  return (
-    <Section title="agents">
-      <ul className="lines">
-        {agents.map((a) => (
-          <li key={a.instanceId} className="line">
-            <span className="line-main">
-              <AgentName name={a.name} />
-            </span>
-            {login?.instanceId === a.instanceId ? (
-              <LoginRunning login={login} onCancel={onCancelLogin} />
-            ) : a.signedIn ? (
-              <span className="line-ok">
-                <Icon name="check" size={10} /> signed in
-              </span>
-            ) : a.canSignIn ? (
-              <button
-                className="btn btn-sm btn-outline"
-                disabled={busy || !!login || m.state === "missing"}
-                onClick={() => onLogin(signInTo(a))}
-              >
-                Sign in
-              </button>
-            ) : (
-              <span className="caption">signed out</span>
-            )}
-          </li>
-        ))}
-      </ul>
-    </Section>
-  );
-}
-
-/** T3 Connect: the user's phone or a browser reach the machine with their T3 account. */
-function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
-  return (
-    <Section title="other devices">
-      <ul className="lines">
-        <li className="line">
-          <span className="line-main">T3 Connect</span>
-          {m.connect ? (
-            <span className="line-ok">
-              <Icon name="check" size={10} /> on
-            </span>
-          ) : m.login && m.login.instanceId === null ? (
-            <LoginRunning login={m.login} onCancel={onCancelLogin} />
-          ) : (
-            <button
-              className="btn btn-sm btn-outline"
-              disabled={busy || !!m.login || m.state === "missing"}
-              onClick={() => onLogin(TURN_ON_CONNECT)}
-            >
-              Turn on
-            </button>
-          )}
-        </li>
-        {m.connect ? null : (
-          <li className="line">
-            <span className="line-main line-dim">T3 Code on your phone or in a browser, with your T3 account</span>
-          </li>
-        )}
-      </ul>
-    </Section>
-  );
-}
-
 /** Its T3 projects, and adding one the way T3 Code's "Add to another machine" does. */
 function Projects({
   m,
@@ -404,7 +312,7 @@ function Projects({
   onAddProject: (p: LocalProject) => void;
 }) {
   const gone = m.state === "missing";
-  if (gone && !m.projects.length) return null;
+  if ((gone || m.stuck) && !m.projects.length) return null;
   return (
     <Section title="projects" count={m.projects.length}>
       <ul className="lines">
@@ -420,12 +328,7 @@ function Projects({
             ) : null}
           </li>
         ))}
-        {!m.projects.length && !gone ? (
-          <li className="line">
-            <span className="line-main line-dim">Cloned from its git remote, .env files included</span>
-          </li>
-        ) : null}
-        {gone ? null : (
+        {gone || m.stuck ? null : (
           <li className="line line-send">
             <ProjectPicker m={m} initialOpen={pickProject} onAdd={onAddProject} />
           </li>
@@ -434,7 +337,6 @@ function Projects({
     </Section>
   );
 }
-
 
 /** The rare stuff: size and delete, folded away. */
 function MachineMore({

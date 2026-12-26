@@ -16,11 +16,12 @@ interface Props {
   onSave: (s: Settings) => Promise<void>;
   /** never rejects; errors are shown by the caller */
   onAddMcp: (client: McpClient) => Promise<void>;
+  onOpenLog: () => void;
   onQuit: () => void;
   onBack: () => void;
 }
 
-export function SettingsView({ state, onSave, onAddMcp, onQuit, onBack }: Props) {
+export function SettingsView({ state, onSave, onAddMcp, onOpenLog, onQuit, onBack }: Props) {
   // optimistic while saving; the backend sends the new state before the save resolves
   const [saving, setSaving] = useState<Settings | null>(null);
   const s = saving ?? state.settings;
@@ -63,6 +64,18 @@ export function SettingsView({ state, onSave, onAddMcp, onQuit, onBack }: Props)
             onChange={(e) => change({ startAtLogin: e.target.checked })}
           />
         </label>
+        {state.t3.version ? (
+          <div className="setting setting-row">
+            <span className="setting-name">T3 Code</span>
+            {state.t3.broken.length ? (
+              <span className="setting-value is-danger">{state.t3.version} · t3boat needs an update</span>
+            ) : (
+              <span className="line-ok">
+                <Icon name="check" size={10} /> {state.t3.version}
+              </span>
+            )}
+          </div>
+        ) : null}
         <div className="setting">
           <span className="caption">mcp</span>
           <span className="setting-name">
@@ -120,9 +133,14 @@ export function SettingsView({ state, onSave, onAddMcp, onQuit, onBack }: Props)
           {email && plan && " · "}
           {plan}
         </span>
-        <button className="btn btn-sm btn-quiet" onClick={onQuit}>
-          Quit t3boat
-        </button>
+        <span className="settings-actions">
+          <button className="btn btn-link" onClick={onOpenLog}>
+            Log
+          </button>
+          <button className="btn btn-sm btn-quiet" onClick={onQuit}>
+            Quit t3boat
+          </button>
+        </span>
       </div>
     </div>
   );

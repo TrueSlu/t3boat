@@ -2,9 +2,12 @@
 //! both drive it.
 
 use crate::boat::{Boat, Starts};
+use crate::machine::disk::DiskView;
+use crate::machine::link::LinkView;
 use crate::machine::{provision, signin, Event, MachineRuntime, Power, Shared, WatchdogPhase};
 use crate::proxy;
-use crate::store::{Doomed, Settings, Spend, State, Store};
+use crate::store::{Doomed, LeftInT3, Settings, Spend, State, Store};
+use crate::t3check::{self, T3Check};
 use crate::t3desktop::T3Desktop;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -29,6 +32,8 @@ const BOAT_POLL_RETRY: Duration = Duration::from_secs(10);
 const COSTS_EVERY: Duration = Duration::from_secs(300);
 /// Opening the panel looks them up again once older than this.
 const COSTS_FRESH: Duration = Duration::from_secs(30);
+/// T3 Code's version and links are read this often: it updates itself, and links are the user's too.
+const T3_POLL: Duration = Duration::from_secs(10 * 60);
 
 /// Why the app cannot run yet, in the order the user has to fix it.
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
@@ -75,9 +80,19 @@ pub struct MachineView {
     pub detail: String,
     /// Why the last wake failed, in plain words, until one succeeds or T3 answers anyway; not while it wakes again.
     pub wake_error: Option<String>,
+    /// That is for good: its disk is too full to wake.
+    pub stuck: bool,
     /// Set while `detail` counts down, so the UI can tick it between updates.
     pub countdown: Option<Countdown>,
     pub paired: bool,
+    /// Where T3 Code reaches it, which is all T3's "Add the backend at …?" says of it.
+    pub address: String,
+    /// T3 Code was asked to add it and shows, or showed, that question.
+    pub asked: bool,
+    /// T3 Code holds a connection to it now, asleep or not.
+    pub connected: bool,
+    /// Whether agents on this computer can work on it.
+    pub link: LinkView,
     /// Its agents whose sign-in is known.
     pub agents: Vec<AgentLogin>,
     /// No agent there is signed in: it needs one of those t3boat can sign in.
@@ -95,6 +110,8 @@ pub struct MachineView {
     pub waiting: bool,
     /// T3 Connect is on: other devices reach it with the user's T3 account.
     pub connect: bool,
+    /// How full its disk is; none until it ran since t3boat started.
+    pub disk: Option<DiskView>,
 }
 
 /// `detail` as `template` with `{left}` filled in: the time left until `ends_at` (unix ms).
@@ -197,6 +214,8 @@ pub struct App {
     reaper: Notify,
     /// Polls Boat now: a machine was added.
     power_poll: Notify,
+    left_in_t3: Mutex<Vec<LeftInT3>>,
+    t3_check: Mutex<T3Check>,
 }
 
 impl App {
@@ -228,6 +247,7 @@ impl App {
                 .build()?,
             saving: Mutex::new(HashSet::new()),
             costs_stale: Notify::new(),
+            links: tokio::sync::Mutex::new(None),
         });
         let app = Arc::new(Self {
             shared,
@@ -242,6 +262,8 @@ impl App {
             doomed: Mutex::new(doomed),
             reaper: Notify::new(),
             power_poll: Notify::new(),
+            left_in_t3: Mutex::new(state.left_in_t3),
+            t3_check: Mutex::default(),
         });
         for record in state.machines {
             app.spawn(app.runtime(record));
@@ -249,7 +271,66 @@ impl App {
         tokio::spawn(app.clone().reap());
         tokio::spawn(app.clone().follow_power());
         tokio::spawn(app.clone().follow_costs());
+        tokio::spawn(app.clone().follow_t3());
         Ok(app)
+    }
+
+    /// Follows the desktop app: its version, whether t3boat still reads it right, and which
+    /// machines are linked there, asleep ones included.
+    async fn follow_t3(self: Arc<Self>) {
+        // The version whose projects were read: that takes a whole snapshot, so once for each.
+        let mut projects_read = None;
+        let mut projects = Ok(());
+        loop {
+            let t3 = &self.shared.t3;
+            let version = t3.version().await;
+            let links = self.shared.t3_links(Duration::ZERO).await;
+            match &links {
+                Ok(links) => self.machines().iter().for_each(|m| m.note_links(links)),
+                Err(e) => tracing::warn!("listing T3 Code's links: {e:#}"),
+            }
+            if version.is_ok() && projects_read.as_ref() != version.as_ref().ok() {
+                projects = t3.projects().await.map(drop);
+                // Not running: read once it is.
+                if projects.is_ok() || t3check::unreadable(&projects) {
+                    projects_read = version.as_ref().ok().cloned();
+                }
+            }
+            let broken = t3check::broken(&t3check::Answers {
+                version: t3check::unreadable(&version),
+                links: t3check::unreadable(&links),
+                projects: t3check::unreadable(&projects),
+                config: self.machines().iter().any(|m| m.cache.lock().unwrap().config_unreadable()),
+            });
+            let check = T3Check { version: version.ok(), broken };
+            let news = {
+                let mut held = self.t3_check.lock().unwrap();
+                let news = !check.broken.is_empty() && held.broken != check.broken;
+                *held = check.clone();
+                news
+            };
+            if news {
+                tracing::warn!("T3 Code {:?} changed what t3boat reads: {:?}", check.version, check.broken);
+                self.shared.notify("t3boat needs an update", check.text());
+            }
+            self.shared.changed();
+            tokio::time::sleep(T3_POLL).await;
+        }
+    }
+
+    pub fn t3_check(&self) -> T3Check {
+        self.t3_check.lock().unwrap().clone()
+    }
+
+    pub fn left_in_t3(&self) -> Vec<LeftInT3> {
+        self.left_in_t3.lock().unwrap().clone()
+    }
+
+    /// The user removed the deleted machine at `address` from T3 Code.
+    pub fn removed_from_t3(&self, address: &str) {
+        self.left_in_t3.lock().unwrap().retain(|l| l.address != address);
+        self.shared.persist();
+        self.shared.changed();
     }
 
     /// Follows every machine's power with one `boat list` a poll. One waking or going to sleep
@@ -498,12 +579,14 @@ impl App {
         let creating: Vec<Doomed> = self.creating.lock().unwrap().iter().filter_map(Creating::doomed).collect();
         let machines = self.machines().iter().map(|m| m.record()).collect();
         let doomed = self.doomed.lock().unwrap().iter().cloned().chain(creating).collect();
+        let left_in_t3 = self.left_in_t3();
         let state = State {
             machines,
             settings: self.settings(),
             spend,
             retired_ports,
             doomed,
+            left_in_t3,
             pending_sandboxes: Vec::new(),
         };
         if let Err(e) = self.store.save(&state) {
@@ -645,16 +728,20 @@ impl App {
         Ok(project)
     }
 
-    /// Opens T3 Code's own "add backend" confirmation for this machine.
+    /// Has T3 Code ask the user whether to add this machine. Its question names only an address,
+    /// and it comes to the front over t3boat, so a notification says which machine that is.
     pub fn pair(&self, machine: &MachineRuntime) -> Result<()> {
+        let (name, address) = (machine.record().name, machine.address());
         let code = machine.auth.new_pairing_code();
-        let pairing_url = format!("http://localhost:{}/pair#token={code}", machine.record().local_port);
-        open_url(&format!("t3code://pair?pairingUrl={}", urlencoding::encode(&pairing_url)))
+        let pairing_url = format!("{address}/pair#token={code}");
+        open_url(&format!("t3code://pair?pairingUrl={}", urlencoding::encode(&pairing_url)))?;
+        machine.set_asked(true);
+        self.shared.notify(format!("Confirm {name} in T3 Code"), format!("T3 Code asks to add {address}. That is {name}."));
+        Ok(())
     }
 
     /// Refuses while work runs on the machine, unless `discard`. T3 Code offers no way to remove
-    /// a backend from outside, so a paired machine ends with T3 Code in front and a note on what
-    /// to remove there.
+    /// a machine from outside, so one it has stays noted in `left_in_t3` until the user did.
     pub async fn delete_machine(&self, machine: &MachineRuntime, discard: bool) -> Result<()> {
         // Boat can't report a deleted sandbox's usage: the last chance to count its tail.
         self.refresh_spend(machine).await;
@@ -683,6 +770,9 @@ impl App {
             r.tasks.iter().for_each(JoinHandle::abort);
         }
         self.retired_ports.lock().unwrap().push(record.local_port);
+        if !record.client_tokens.is_empty() {
+            self.left_in_t3.lock().unwrap().push(LeftInT3 { name: record.name.clone(), address: machine.address() });
+        }
         // Saved before the slow part: a quit meanwhile must not bring back a machine with no dir.
         self.shared.persist();
         self.shared.changed();
@@ -690,13 +780,6 @@ impl App {
         let _ = std::fs::remove_dir_all(machine.dir());
         if let Err(e) = self.shared.t3.unlink(&record.environment_id).await {
             tracing::warn!("unlinking {id} from T3 Code: {e:#}");
-        }
-        if !record.client_tokens.is_empty() {
-            self.shared.notify(
-                format!("Remove {} from T3 Code", record.name),
-                "T3 Code still lists it. Remove it there under Settings → Environments.",
-            );
-            let _ = self.shared.t3.activate();
         }
         Ok(())
     }
@@ -711,8 +794,13 @@ impl App {
                 state: MachineState::Creating,
                 detail: c.step.clone(),
                 wake_error: None,
+                stuck: false,
                 countdown: None,
                 paired: false,
+                address: format!("http://localhost:{}", c.port),
+                asked: false,
+                connected: false,
+                link: LinkView::default(),
                 agents: Vec::new(),
                 needs_sign_in: false,
                 login: None,
@@ -722,6 +810,7 @@ impl App {
                 keep_awake_forever: false,
                 waiting: false,
                 connect: false,
+                disk: None,
             });
         }
         views
@@ -880,8 +969,8 @@ impl App {
         })
     }
 
-    /// Brings T3 Code forward on `thread`, or just to the front; an unpaired machine gets the
-    /// "add backend" dialog instead.
+    /// Brings T3 Code forward on `thread`, or just to the front; one it doesn't have yet, it is
+    /// asked to add instead.
     pub fn open_in_t3(&self, machine: &MachineRuntime, thread: Option<&str>) -> Result<()> {
         let record = machine.record();
         if record.client_tokens.is_empty() {
@@ -944,8 +1033,13 @@ fn view(m: &MachineRuntime) -> MachineView {
         detail,
         // Waking again, the last failure is no news; gone, it is beside the point.
         wake_error: m.wake_error().filter(|_| !m.is_waking() && m.power() != Power::Missing),
+        stuck: m.is_stuck() && !m.is_waking() && m.power() != Power::Missing,
         countdown,
         paired: !r.client_tokens.is_empty(),
+        address: m.address(),
+        asked: m.is_asked(),
+        connected: m.is_connected(),
+        link: m.link_view(),
         agents: agents
             .iter()
             .filter(|a| matches!(a.status.as_str(), "authenticated" | "unauthenticated"))
@@ -966,6 +1060,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         keep_awake_forever: running_watchdog.is_some_and(|w| w.keep_awake_forever),
         waiting: running_watchdog.is_some_and(|w| w.waiting_threads > 0),
         connect: r.connect,
+        disk: m.disk_view(),
     }
 }
 

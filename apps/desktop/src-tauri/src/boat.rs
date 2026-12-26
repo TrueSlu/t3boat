@@ -348,8 +348,9 @@ impl Boat {
 
     /// Copies a local file to `remote_path` on the sandbox.
     pub async fn upload(&self, id: &str, local: &Path, remote_path: &str) -> Result<()> {
-        let to = format!("{id}:{remote_path}");
-        self.run(&["scp", path_str(local)?, &to], Duration::from_secs(1800)).await.map(drop)
+        // Boat's file API, not `scp`: that needs ssh to know the sandbox's host key, which it does
+        // not on Windows.
+        self.run(&["files", "put", id, path_str(local)?, remote_path], Duration::from_secs(1800)).await.map(drop)
     }
 
     /// Forwards `port` on this computer to the same port in the sandbox, for as long as the
@@ -498,6 +499,13 @@ pub struct Refusal {
     said: String,
 }
 
+/// A stopped sandbox whose disk outgrew what Boat can resume, in GB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskFull {
+    pub used: f64,
+    pub limit: f64,
+}
+
 impl Refusal {
     fn new(sub: &str, stdout: &str, stderr: &str) -> Self {
         let said = said(stdout, stderr).to_owned();
@@ -505,9 +513,31 @@ impl Refusal {
         Self { sub: sub.to_owned(), code, said }
     }
 
-    /// What it means for the user. Codes from docs.boat.dev (API errors, free trial, troubleshooting).
-    fn plain(&self) -> &'static str {
-        match self.code.as_deref() {
+    /// Boat's own sentence, from the error line's JSON or as printed.
+    fn words(&self) -> Option<String> {
+        let json = Boat::last_json(&self.said).ok();
+        let words = json.as_ref().and_then(|v| v["error"].as_str().or(v["message"].as_str())).unwrap_or(&self.said);
+        let line = words.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{'))?;
+        Some(if line.chars().count() > 240 { line.chars().take(239).chain(['…']).collect() } else { line.to_owned() })
+    }
+
+    /// "This sandbox uses 76.1 GB of disk, which does not fit any available 'default' machine
+    /// (largest budget: 76.0 GB). …": Boat gives it the same code as any failed resume.
+    fn disk_full(&self) -> Option<DiskFull> {
+        let gb = |after: &str| self.said.split_once(after)?.1.split_once(" GB")?.0.trim().parse().ok();
+        Some(DiskFull { used: gb("sandbox uses ")?, limit: gb("largest budget: ")? })
+    }
+
+    /// What it means for the user. Codes from docs.boat.dev (API errors, free trial, troubleshooting);
+    /// for any other, what Boat said.
+    fn plain(&self) -> String {
+        if let Some(DiskFull { used, limit }) = self.disk_full() {
+            return format!(
+                "Its disk is too full to wake: {used} GB, and Boat fits {limit} GB on this size. \
+                 A larger size may still fit it; otherwise delete it and start a new one."
+            );
+        }
+        let known = match self.code.as_deref() {
             Some("rate_limited") => "Boat's limit on machine starts is reached for now. Try again later.",
             Some("limit_reached") => "Your Boat plan has as many machines awake as it allows. Put one to sleep first.",
             Some("member_limit_reached") => {
@@ -524,8 +554,14 @@ impl Refusal {
             Some("not_found") => "Boat no longer has this machine.",
             Some("snapshot_not_found") => "Boat has no saved backup of this machine.",
             Some("no_ready_machine" | "service_unavailable") => "Boat has no machine free right now. Try again in a moment.",
-            _ => "Boat couldn't do that just now. Try again in a moment.",
-        }
+            _ => {
+                return self.words().map_or_else(
+                    || "Boat couldn't do that just now. Try again in a moment.".to_owned(),
+                    |words| format!("Boat said: {words}"),
+                )
+            }
+        };
+        known.to_owned()
     }
 }
 
@@ -542,9 +578,14 @@ fn refused(e: &anyhow::Error, code: &str) -> bool {
     e.downcast_ref::<Refusal>().is_some_and(|r| r.code.as_deref() == Some(code))
 }
 
+/// The machine can't wake until its disk is smaller, which only a running one can make it.
+pub fn disk_full(e: &anyhow::Error) -> Option<DiskFull> {
+    e.chain().find_map(|c| c.downcast_ref::<Refusal>()?.disk_full())
+}
+
 /// An error as the user reads it: Boat's refusals in plain words, the rest as is.
 pub fn plain(e: &anyhow::Error) -> String {
-    let part = |c: &(dyn std::error::Error + 'static)| c.downcast_ref::<Refusal>().map_or_else(|| c.to_string(), |r| r.plain().into());
+    let part = |c: &(dyn std::error::Error + 'static)| c.downcast_ref::<Refusal>().map_or_else(|| c.to_string(), Refusal::plain);
     e.chain().map(part).collect::<Vec<_>>().join(": ")
 }
 
@@ -553,9 +594,57 @@ pub(crate) fn path_str(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| anyhow!("path is not UTF-8: {}", path.display()))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::{plain, Boat, Refusal, Resume, Sandbox};
+    use super::{disk_full, plain, DiskFull, Refusal, Sandbox};
+
+    #[test]
+    fn refusals_read_plainly() {
+        let refusal = |said: &str| anyhow::Error::from(Refusal::new("resume", said, said));
+        let limit = refusal(
+            r#"{"code":"rate_limited","error":"You used all 200 sandbox starts included in the last 24 hours.","event":"error","status":429}"#,
+        );
+        assert_eq!(plain(&limit), "Boat's limit on machine starts is reached for now. Try again later.");
+        assert!(format!("{limit:#}").contains("You used all 200"), "Boat's own words stay in the logs");
+        let other = refusal(r#"{"code":"resume_failed","error":"The disk could not be read.","event":"error","status":409}"#);
+        assert_eq!(plain(&other), "Boat said: The disk could not be read.");
+        assert_eq!(plain(&refusal("Boat is down\nat line 3")), "Boat said: Boat is down");
+        assert_eq!(plain(&refusal("")), "Boat couldn't do that just now. Try again in a moment.");
+        let restore = refusal(r#"{"code":"snapshot_not_found","error":"not found","status":404}"#).context("restoring failed");
+        assert_eq!(plain(&restore), "restoring failed: Boat has no saved backup of this machine.");
+        assert_eq!(plain(&anyhow::anyhow!("T3 did not answer")), "T3 did not answer");
+    }
+
+    #[test]
+    fn a_disk_too_full_to_resume_says_so() {
+        // As Boat 1.0.200 prints it.
+        let said = r#"{"code":"resume_failed","error":"This sandbox uses 76.1 GB of disk, which does not fit any available 'default' machine (largest budget: 76.0 GB). Delete data in the sandbox and let it snapshot again before resuming or forking.","event":"error","status":409}"#;
+        let e = anyhow::Error::from(Refusal::new("resume", "", said)).context("waking");
+        assert_eq!(disk_full(&e), Some(DiskFull { used: 76.1, limit: 76.0 }));
+        assert!(plain(&e).contains("too full to wake: 76.1 GB, and Boat fits 76 GB"), "{}", plain(&e));
+        assert_eq!(disk_full(&Refusal::new("resume", "", r#"{"code":"rate_limited","error":"no"}"#).into()), None);
+    }
+
+    #[test]
+    fn only_the_trial_lifetime_this_app_sets_is_renewed() {
+        let ends = "2026-11-24T12:00:00Z".parse().unwrap();
+        let sandbox = |ttl_seconds| Sandbox {
+            id: "bx_1".into(),
+            state: "running".into(),
+            stopped_at: None,
+            archive_after: Some(ends),
+            ttl_seconds,
+        };
+        assert_eq!(sandbox(Some(7200)).trial_deadline(), Some(ends));
+        assert_eq!(sandbox(None).trial_deadline(), None);
+        assert_eq!(sandbox(Some(3600)).trial_deadline(), None);
+    }
+}
+
+/// Against fake CLIs: shell scripts.
+#[cfg(all(test, unix))]
+mod cli_tests {
+    use super::{Boat, Resume};
     use std::os::unix::fs::PermissionsExt;
 
     const TRIAL_BOAT: &str = r#"#!/bin/sh
@@ -684,34 +773,5 @@ wait
         }
         assert!(free(), "port {port} still held");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn refusals_read_plainly() {
-        let refusal = |said: &str| anyhow::Error::from(Refusal::new("resume", said, said));
-        let limit = refusal(
-            r#"{"code":"rate_limited","error":"You used all 200 sandbox starts included in the last 24 hours.","event":"error","status":429}"#,
-        );
-        assert_eq!(plain(&limit), "Boat's limit on machine starts is reached for now. Try again later.");
-        assert!(format!("{limit:#}").contains("You used all 200"), "Boat's own words stay in the logs");
-        assert_eq!(plain(&refusal("Boat is down")), "Boat couldn't do that just now. Try again in a moment.");
-        let restore = refusal(r#"{"code":"snapshot_not_found","error":"not found","status":404}"#).context("restoring failed");
-        assert_eq!(plain(&restore), "restoring failed: Boat has no saved backup of this machine.");
-        assert_eq!(plain(&anyhow::anyhow!("T3 did not answer")), "T3 did not answer");
-    }
-
-    #[test]
-    fn only_the_trial_lifetime_this_app_sets_is_renewed() {
-        let ends = "2026-11-24T12:00:00Z".parse().unwrap();
-        let sandbox = |ttl_seconds| Sandbox {
-            id: "bx_1".into(),
-            state: "running".into(),
-            stopped_at: None,
-            archive_after: Some(ends),
-            ttl_seconds,
-        };
-        assert_eq!(sandbox(Some(7200)).trial_deadline(), Some(ends));
-        assert_eq!(sandbox(None).trial_deadline(), None);
-        assert_eq!(sandbox(Some(3600)).trial_deadline(), None);
     }
 }

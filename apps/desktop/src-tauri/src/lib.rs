@@ -6,6 +6,7 @@ pub mod process;
 pub mod projects;
 pub mod proxy;
 pub mod store;
+pub mod t3check;
 pub mod t3desktop;
 mod tray;
 

@@ -20,6 +20,28 @@ async function tauriBackend(): Promise<Backend> {
   };
 }
 
+/**
+ * Whether the user looks at the panel. Outside Tauri always: there it is a page, on the website
+ * in a frame that never has the focus.
+ */
+export function usePanelSeen(): boolean {
+  const [seen, setSeen] = useState(!inTauri || document.hasFocus());
+  useEffect(() => {
+    if (!inTauri) return;
+    const on = () => setSeen(true);
+    const off = () => setSeen(false);
+    window.addEventListener("focus", on);
+    window.addEventListener("pointermove", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("focus", on);
+      window.removeEventListener("pointermove", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+  return seen;
+}
+
 let backendPromise: Promise<Backend> | null = null;
 function backend(): Promise<Backend> {
   backendPromise ??= inTauri ? tauriBackend() : import("./mock").then((m) => m.mockBackend());

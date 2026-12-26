@@ -235,25 +235,39 @@ impl Cache {
             .for_each(|(_, r)| record_config_event(&mut r.value, &event));
     }
 
+    /// The config T3 Code last asked for: it may have recorded another in an encoding it no
+    /// longer asks for.
+    fn last_config(&self) -> Option<&Replay> {
+        self.streams.iter().filter(|(k, _)| key_tag(k) == "subscribeServerConfig").map(|(_, r)| r).max_by_key(|r| r.asked)
+    }
+
     /// The machine's enabled agent providers, per its last config.
     pub fn agents(&self) -> Vec<AgentProvider> {
-        self.streams
-            .iter()
-            .filter(|(k, _)| k.starts_with("subscribeServerConfig "))
-            .flat_map(|(_, r)| &r.value)
-            .find(|i| i["type"] == "snapshot")
+        self.last_config()
+            .and_then(|r| r.value.iter().find(|i| is_config_snapshot(i)))
             .and_then(|s| s["config"]["providers"].as_array())
             .into_iter()
             .flatten()
             .filter(|p| p["enabled"] == true)
             .filter_map(|p| {
+                let instance_id = p["instanceId"].as_str()?;
                 Some(AgentProvider {
-                    instance_id: p["instanceId"].as_str()?.to_owned(),
-                    name: p["displayName"].as_str()?.to_owned(),
+                    instance_id: instance_id.to_owned(),
+                    // T3 leaves a name out where its own default does.
+                    name: p["displayName"].as_str().unwrap_or(default_name(instance_id)).to_owned(),
                     status: p["auth"]["status"].as_str().unwrap_or("unknown").to_owned(),
                 })
             })
             .collect()
+    }
+
+    /// The machine sent its config, but nothing in it that `agents` can read: T3 changed it.
+    pub fn config_unreadable(&self) -> bool {
+        self.last_config().is_some_and(|r| {
+            let snapshot = r.value.iter().find(|i| is_config_snapshot(i));
+            let providers = snapshot.and_then(|s| s["config"]["providers"].as_array());
+            !r.value.is_empty() && !providers.is_some_and(|p| p.iter().all(|p| p["instanceId"].is_string()))
+        })
     }
 }
 
@@ -266,8 +280,23 @@ pub struct AgentProvider {
     pub status: String,
 }
 
+/// T3's name for its default instances, whose id is the driver kind.
+fn default_name(instance_id: &str) -> &str {
+    match instance_id {
+        "claudeAgent" => "Claude",
+        "codex" => "Codex",
+        other => other,
+    }
+}
+
 pub fn cache_path(machine_dir: &Path) -> PathBuf {
     machine_dir.join("cache.json")
+}
+
+/// A config event that carries the whole config: a `snapshot`, or the `compactSnapshot` T3 Code
+/// asks for since 0.1.16. Told by the config itself, as every other event carries a `payload`.
+fn is_config_snapshot(event: &Value) -> bool {
+    event["config"].is_object()
 }
 
 /// Folds a config event into the recording: provider statuses into the snapshot, every other
@@ -275,11 +304,11 @@ pub fn cache_path(machine_dir: &Path) -> PathBuf {
 fn record_config_event(items: &mut Vec<Value>, event: &Value) {
     let providers = items
         .iter_mut()
-        .find(|i| i["type"] == "snapshot")
+        .find(|i| is_config_snapshot(i))
         .and_then(|s| s.get_mut("config"))
         .and_then(|c| c.get_mut("providers"));
     match (event["type"].as_str(), providers) {
-        (Some("snapshot"), _) => *items = vec![event.clone()],
+        _ if is_config_snapshot(event) => *items = vec![event.clone()],
         (Some("providerStatuses"), Some(providers)) => *providers = event["payload"]["providers"].clone(),
         (Some("providerStatusDeltas"), Some(providers)) => {
             *providers = Value::Array(apply_provider_deltas(providers, &event["payload"]["providers"]))
@@ -456,6 +485,44 @@ mod tests {
             c.agents()[0],
             AgentProvider { instance_id: "a".into(), name: "a".into(), status: "unauthenticated".into() }
         );
+    }
+
+    /// T3 Code asks for this encoding since 0.1.16. Its agents read as before, and events fold in.
+    #[test]
+    fn a_compact_config_reads_as_a_snapshot() {
+        let mut c = Cache::default();
+        let compact = json!({"version": 1, "type": "compactSnapshot", "config": {"providers": [
+            {"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true, "auth": {"status": "unauthenticated"}},
+            provider("codex", "authenticated", json!([])),
+            {"instanceId": "cursor", "driver": "cursor", "displayName": "Grok Build", "enabled": false}]}});
+        c.record_stream_items("subscribeServerConfig", CONFIG, &[json!({"type": "settingsUpdated"}), compact.clone()], true);
+        assert_eq!(c.stream(CONFIG).unwrap(), [compact], "a whole config starts the recording over");
+        let agents = c.agents();
+        assert_eq!(agents.len(), 2);
+        assert_eq!((agents[0].name.as_str(), agents[0].status.as_str()), ("Claude", "unauthenticated"));
+        c.fold_providers(&json!([provider("claudeAgent", "authenticated", json!([]))]));
+        assert_eq!(c.agents()[0].status, "authenticated");
+        assert!(!c.config_unreadable());
+    }
+
+    #[test]
+    fn the_agents_are_those_of_the_config_last_asked_for() {
+        let mut c = Cache::default();
+        let config = |status: &str| json!({"type": "snapshot", "config": {"providers": [provider("codex", status, json!([]))]}});
+        c.record_stream_items("subscribeServerConfig", "subscribeServerConfig {\"old\":1}", &[config("unauthenticated")], true);
+        c.streams.values_mut().for_each(|r| r.asked -= 1000);
+        c.record_stream_items("subscribeServerConfig", CONFIG, &[config("authenticated")], true);
+        assert_eq!(c.agents()[0].status, "authenticated");
+    }
+
+    #[test]
+    fn a_config_t3_changed_is_noticed() {
+        let mut c = Cache::default();
+        assert!(!c.config_unreadable(), "none seen yet");
+        for changed in [json!({"type": "deltaSnapshot", "payload": {}}), json!({"type": "snapshot", "config": {"agents": []}})] {
+            c.record_stream_items("subscribeServerConfig", CONFIG, &[changed], true);
+            assert!(c.config_unreadable());
+        }
     }
 
     #[test]
