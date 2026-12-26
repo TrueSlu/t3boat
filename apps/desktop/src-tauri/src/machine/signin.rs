@@ -3,7 +3,7 @@
 //! redirect after "Authorize" lands on the machine: no code to paste, and the credential is
 //! created on the machine and stays there. This computer's own logins are never touched.
 
-use super::login::LoginStep;
+use super::login::{LoginStep, OpenPage};
 use super::MachineRuntime;
 use crate::boat::Attached;
 use crate::proxy::cache::AgentProvider;
@@ -13,9 +13,9 @@ use std::time::Duration;
 
 /// For the CLI to start its login and hand over the page.
 const URL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Authorizing is a click, or a sign-in with a second factor, maybe after finding the tab later.
-/// Cancel ends it sooner.
-const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Authorizing is a click, or a sign-in with a second factor, maybe after finding the tab later:
+/// past this, authorizing in that tab leads nowhere. Cancel ends it sooner.
+const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// On the machine: the page's address passes through a pipe here, and the CLI's output to a log.
 const LOGIN_DIR: &str = "/tmp/t3boat-login";
 
@@ -33,7 +33,7 @@ impl Agent {
     }
 
     /// Its default instance's id: the driver kind.
-    fn instance_id(self) -> &'static str {
+    pub fn instance_id(self) -> &'static str {
         match self {
             Self::Claude => "claudeAgent",
             Self::Codex => "codex",
@@ -63,17 +63,16 @@ pub fn needs_sign_in(agents: &[AgentProvider]) -> bool {
 }
 
 impl MachineRuntime {
-    pub async fn sign_in(&self, agent: Agent) -> Result<()> {
+    /// `App::sign_in` is for callers: a Codex sign-in on another machine may be in the way.
+    pub(crate) async fn sign_in(&self, agent: Agent, open: OpenPage) -> Result<()> {
         // Shown by T3's name for it, as its row in details is.
-        let name = self
-            .cache
-            .lock()
-            .unwrap()
-            .agents()
-            .into_iter()
-            .find(|a| a.instance_id == agent.instance_id())
-            .map_or_else(|| agent.name().to_owned(), |a| a.name);
-        self.run_login(Some(agent.instance_id()), &name, self.agent_login(agent)).await
+        let name = self.agent(agent).map_or_else(|| agent.name().to_owned(), |a| a.name);
+        self.run_login(Some(agent.instance_id()), &name, open, self.agent_login(agent)).await
+    }
+
+    /// What T3 there says of `agent`.
+    pub fn agent(&self, agent: Agent) -> Option<AgentProvider> {
+        self.cache.lock().unwrap().agents().into_iter().find(|a| a.instance_id == agent.instance_id())
     }
 
     async fn agent_login(&self, agent: Agent) -> Result<()> {
@@ -117,7 +116,7 @@ impl MachineRuntime {
         self.open_login_page(&url)?;
         tokio::time::timeout(AUTHORIZE_TIMEOUT, job.wait())
             .await
-            .map_err(|_| anyhow!("the {name} sign-in was not finished in the browser"))?
+            .map_err(|_| anyhow!("nobody authorized the {name} sign-in for an hour, so its page no longer works; sign in again"))?
             .with_context(failed)
     }
 }

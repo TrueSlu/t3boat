@@ -3,6 +3,7 @@
 
 use crate::app::{self, App, Costs, MachineState, MachineView, Setup};
 use crate::boat::Boat;
+use crate::machine::login::in_new_tab;
 use crate::machine::provision::{SizeInfo, SIZES};
 use crate::machine::Event;
 use crate::mcp;
@@ -521,8 +522,9 @@ fn get_machine_details(ui: State<'_, Ui>, id: String) -> Res<app::MachineDetails
 async fn sign_in_agent(handle: AppHandle, ui: State<'_, Ui>, id: String, instance_id: String) -> Res<bool> {
     let agent = crate::machine::signin::Agent::from_instance(&instance_id)
         .ok_or("this agent has to be signed in from T3 Code's settings")?;
-    let machine = ui.app()?.machine(&id).map_err(err)?;
-    let result = finished(machine.sign_in(agent).await);
+    let app = ui.app()?;
+    let machine = app.machine(&id).map_err(err)?;
+    let result = finished(app.sign_in(&machine, agent, in_new_tab()).await);
     tell_sign_in(&handle, &machine.record().name, &format!("{} is signed in.", agent.name()), &result);
     result
 }
@@ -540,7 +542,7 @@ fn tell_sign_in(handle: &AppHandle, machine: &str, done: &str, result: &Res<bool
 #[tauri::command]
 async fn turn_on_connect(handle: AppHandle, ui: State<'_, Ui>, id: String) -> Res<bool> {
     let machine = ui.app()?.machine(&id).map_err(err)?;
-    let result = finished(machine.turn_on_connect().await);
+    let result = finished(machine.turn_on_connect(in_new_tab()).await);
     let done = "It is in T3 Code on your phone and in the browser now, under the same T3 account.";
     tell_sign_in(&handle, &machine.record().name, done, &result);
     result

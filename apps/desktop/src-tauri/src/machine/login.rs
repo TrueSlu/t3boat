@@ -31,8 +31,20 @@ pub enum LoginStep {
     Finishing,
 }
 
+/// Takes the user to a sign-in's page, given its address.
+pub type OpenPage = Box<dyn FnOnce(&str) -> Result<()> + Send>;
+
+/// In a new tab of the user's browser.
+pub fn in_new_tab() -> OpenPage {
+    Box::new(crate::app::open_url)
+}
+
 pub(super) struct Login {
     view: LoginView,
+    /// Until its page is there to open.
+    open: Option<OpenPage>,
+    /// Its page's address, once there.
+    page: Option<String>,
     /// Holds a cancel until a cancellable step takes it: one that came during a step that isn't
     /// fires as the next starts.
     cancel: Arc<Notify>,
@@ -53,11 +65,12 @@ impl std::error::Error for Cancelled {}
 impl MachineRuntime {
     /// Wakes the machine and runs `login` on it as its sign-in for `instance_id` (an agent's, none
     /// for T3 Connect) named `name`, through to what puts the sign-in to use: it ends shown with
-    /// its outcome.
+    /// its outcome. `open` takes the user to its page.
     pub(super) async fn run_login(
         &self,
         instance_id: Option<&str>,
         name: &str,
+        open: OpenPage,
         login: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         {
@@ -71,6 +84,8 @@ impl MachineRuntime {
                     name: name.to_owned(),
                     step: LoginStep::Waking,
                 },
+                open: Some(open),
+                page: None,
                 cancel: Arc::new(Notify::new()),
             });
         }
@@ -118,11 +133,24 @@ impl MachineRuntime {
         }
     }
 
-    /// Opens the sign-in's page here: the user takes it from there.
+    /// Takes the user to the sign-in's page: they go on from there.
     pub(super) fn open_login_page(&self, url: &str) -> Result<()> {
-        crate::app::open_url(url)?;
+        let open = self.login.lock().unwrap().as_mut().and_then(|l| {
+            l.page = Some(url.to_owned());
+            l.open.take()
+        });
+        open.ok_or_else(|| anyhow!("no sign-in runs there"))?(url)?;
         self.set_login_step(LoginStep::Browser);
         Ok(())
+    }
+
+    /// The page of the running sign-in for `instance_id` (as in `run_login`), while it waits for
+    /// the user there.
+    pub fn login_page(&self, instance_id: Option<&str>) -> Option<String> {
+        let login = self.login.lock().unwrap();
+        let login = login.as_ref()?;
+        let waits = login.view.step == LoginStep::Browser && login.view.instance_id.as_deref() == instance_id;
+        login.page.clone().filter(|_| waits)
     }
 
     pub(super) fn set_login_step(&self, step: LoginStep) {

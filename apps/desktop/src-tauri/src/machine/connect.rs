@@ -3,7 +3,7 @@
 //! with T3's `t3 connect login` and `t3 up --connect`, which t3boat runs there: the sign-in page
 //! opens here, and once it is on, t3boat turns on the one setting a sleeping machine needs.
 
-use super::login::LoginStep;
+use super::login::{LoginStep, OpenPage};
 use super::MachineRuntime;
 use crate::boat::Attached;
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,9 +22,9 @@ const UP_TIMEOUT_SECS: u64 = 5 * 60;
 
 impl MachineRuntime {
     /// Resolves once other devices can reach the machine through T3 Connect, after the user
-    /// signed in to their T3 account in the browser.
-    pub async fn turn_on_connect(&self) -> Result<()> {
-        self.run_login(None, CONNECT, self.connect_setup()).await
+    /// signed in to their T3 account in the browser, where `open` takes them.
+    pub async fn turn_on_connect(&self, open: OpenPage) -> Result<()> {
+        self.run_login(None, CONNECT, open, self.connect_setup()).await
     }
 
     /// Reads whether T3 Connect is on, for a machine that just woke: it can be turned on or off
