@@ -528,6 +528,11 @@ impl Refusal {
         Some(DiskFull { used: gb("sandbox uses ")?, limit: gb("largest budget: ")? })
     }
 
+    /// The user's plan leaves out what was asked: trying again can't help until they change it.
+    fn not_in_plan(&self) -> bool {
+        matches!(self.code.as_deref(), Some("plan_required" | "trial_saved_snapshots_not_allowed"))
+    }
+
     /// What it means for the user. Codes from docs.boat.dev (API errors, free trial, troubleshooting);
     /// for any other, what Boat said.
     fn plain(&self) -> String {
@@ -546,6 +551,13 @@ impl Refusal {
             Some("trial_compute_limit_reached") => "Your Boat free trial's hours are used up. Start a plan on Boat to go on.",
             Some("trial_machine_class_not_allowed") => "This size needs a paid Boat plan.",
             Some("trial_saved_snapshots_not_allowed") => "Saving a backup needs a paid Boat plan.",
+            Some("plan_required") => {
+                let dollars = Boat::last_json(&self.said).ok().and_then(|v| v["requiredPlanDollars"].as_u64());
+                return dollars.map_or_else(
+                    || "Your Boat plan doesn't include this.".to_owned(),
+                    |d| format!("This needs Boat's ${d} a month plan."),
+                );
+            }
             Some("billing_required") => "Boat needs a payment first. Check billing on boat.dev.",
             Some("credit_required") => "Your Boat wallet is empty. Add money on boat.dev.",
             Some("team_member_cap_reached") => "You reached the spending cap your Boat organization set. An owner can raise it.",
@@ -583,6 +595,11 @@ pub fn disk_full(e: &anyhow::Error) -> Option<DiskFull> {
     e.chain().find_map(|c| c.downcast_ref::<Refusal>()?.disk_full())
 }
 
+/// Boat refused it because the user's plan leaves it out.
+pub fn not_in_plan(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Refusal>().is_some_and(Refusal::not_in_plan))
+}
+
 /// An error as the user reads it: Boat's refusals in plain words, the rest as is.
 pub fn plain(e: &anyhow::Error) -> String {
     let part = |c: &(dyn std::error::Error + 'static)| c.downcast_ref::<Refusal>().map_or_else(|| c.to_string(), Refusal::plain);
@@ -596,7 +613,7 @@ pub(crate) fn path_str(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{disk_full, plain, DiskFull, Refusal, Sandbox};
+    use super::{disk_full, not_in_plan, plain, DiskFull, Refusal, Sandbox};
 
     #[test]
     fn refusals_read_plainly() {
@@ -613,6 +630,16 @@ mod tests {
         let restore = refusal(r#"{"code":"snapshot_not_found","error":"not found","status":404}"#).context("restoring failed");
         assert_eq!(plain(&restore), "restoring failed: Boat has no saved backup of this machine.");
         assert_eq!(plain(&anyhow::anyhow!("T3 did not answer")), "T3 did not answer");
+    }
+
+    #[test]
+    fn a_plan_without_backups_says_so() {
+        // As Boat prints it on a plan below that one.
+        let said = r#"{"code":"plan_required","error":"Your plan does not include saved snapshots. It comes with the $100/month plan and higher: run `boat billing plan 100` or open Billing in the dashboard.","event":"error","requiredPlanDollars":100,"status":403,"upgradeCommand":"boat billing plan 100"}"#;
+        let e = anyhow::Error::from(Refusal::new("snapshot", "", said)).context("saving");
+        assert!(not_in_plan(&e));
+        assert_eq!(plain(&e), "saving: This needs Boat's $100 a month plan.");
+        assert!(!not_in_plan(&Refusal::new("snapshot", "", r#"{"code":"rate_limited","error":"no"}"#).into()));
     }
 
     #[test]

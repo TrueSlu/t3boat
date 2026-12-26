@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch, Notify};
@@ -167,6 +167,8 @@ pub struct Shared {
     pub costs_stale: Notify,
     /// This computer's T3 links as last listed: `t3_links`.
     pub links: tokio::sync::Mutex<Option<(Instant, Vec<Link>)>>,
+    /// The user was told their Boat plan has no backups: news once, not once per machine.
+    pub told_no_backups: AtomicBool,
 }
 
 impl Shared {
@@ -1383,6 +1385,7 @@ case "$1" in
   info) echo "{\"sandbox\":{\"id\":\"bx_a\",\"state\":\"$(cat "$d/state")\"}}" ;;
   resume) echo running > "$d/state"; echo '{}' ;;
   files) ;;
+  snapshot) echo '{"code":"plan_required","error":"Not in your plan.","requiredPlanDollars":100}' >&2; exit 1 ;;
   exec) printf '%s' "$8" > "$d/script"; printf '%s\n' '{"exitCode":0,"stdout":"{\"environmentId\":\"env\"}\n"}' ;;
   *) exit 1 ;;
 esac
@@ -1417,6 +1420,7 @@ esac
         machine: Arc<MachineRuntime>,
         dir: PathBuf,
         requests: Arc<Mutex<Vec<String>>>,
+        events: mpsc::UnboundedReceiver<Event>,
     }
 
     impl Drop for Woken {
@@ -1445,15 +1449,17 @@ esac
         }
         std::fs::write(dir.join("state"), "stopped").unwrap();
         let (url, requests) = serve_machine(busy).await;
+        let (sender, events) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             boat: Boat::at(dir.join("boat")),
             t3: T3Desktop::at(dir.join("t3")),
             settings: RwLock::new(Settings::default()),
-            events: mpsc::unbounded_channel().0,
+            events: sender,
             http: reqwest::Client::new(),
             saving: Mutex::default(),
             costs_stale: Notify::new(),
             links: Default::default(),
+            told_no_backups: Default::default(),
         });
         let record = Machine {
             id: "bx_a".into(),
@@ -1478,7 +1484,7 @@ esac
         let machine = Arc::new(MachineRuntime::new(shared, record, dir.join("machine")));
         machine.ensure_awake("a test").await.unwrap();
         assert_eq!(machine.power(), Power::Running);
-        Woken { machine, dir, requests }
+        Woken { machine, dir, requests, events }
     }
 
     /// New scripts alone don't hold a wake up: the run loop applies them live. Nor does the
@@ -1508,6 +1514,25 @@ esac
         let w = wake("wake-busy", "1.0", "older", "2.0", true).await;
         assert_eq!(w.boat_calls(), ["info", "resume"]);
         assert_eq!(w.machine.record().t3_version, "1.0");
+    }
+
+    /// Eight machines once meant eight warnings an hour after every start.
+    #[tokio::test]
+    async fn a_plan_without_backups_is_told_once() {
+        let mut w = wake("no-backups", "1.0", "older", "1.0", false).await;
+        let stop = chrono::Utc::now();
+        for _ in 0..2 {
+            w.machine.save_snapshot("bx_a".into(), stop).await;
+        }
+        let mut told = Vec::new();
+        while let Ok(event) = w.events.try_recv() {
+            if let Event::Notify { title, body } = event {
+                told.push((title, body));
+            }
+        }
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, "Your Boat plan has no backups");
+        assert!(told[0].1.starts_with("This needs Boat's $100 a month plan. "), "{}", told[0].1);
     }
 
     /// The desktop app's version downloads onto a running machine on another one, beside it: the

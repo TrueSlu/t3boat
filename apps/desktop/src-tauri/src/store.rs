@@ -100,6 +100,8 @@ pub struct State {
     pub doomed: Vec<Doomed>,
     /// Deleted machines T3 Code may still list, until the user says they removed them there.
     pub left_in_t3: Vec<LeftInT3>,
+    /// The user was told their Boat plan has no backups.
+    pub told_no_backups: bool,
     /// Older state files' sandboxes of creates still running, loaded into `doomed`. Never written:
     /// those go to `doomed` now, with their snapshot.
     #[serde(skip_serializing)]

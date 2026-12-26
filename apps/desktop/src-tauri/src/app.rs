@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Notify};
@@ -248,6 +249,7 @@ impl App {
             saving: Mutex::new(HashSet::new()),
             costs_stale: Notify::new(),
             links: tokio::sync::Mutex::new(None),
+            told_no_backups: state.told_no_backups.into(),
         });
         let app = Arc::new(Self {
             shared,
@@ -587,6 +589,7 @@ impl App {
             retired_ports,
             doomed,
             left_in_t3,
+            told_no_backups: self.shared.told_no_backups.load(Ordering::Relaxed),
             pending_sandboxes: Vec::new(),
         };
         if let Err(e) = self.store.save(&state) {
