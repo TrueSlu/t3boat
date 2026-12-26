@@ -1,10 +1,11 @@
 //! MCP server so coding agents on this computer (Claude Code, Codex) can drive t3boat:
 //! streamable HTTP on loopback, one JSON response per request. Local processes are trusted
-//! (they could run the Boat CLI anyway); Host and Origin checks keep web pages out.
+//! (they could run the Boat CLI anyway); Host and Origin checks keep web pages out. The page an
+//! agent's sign-in request opens is served here too (`signin_page.rs`).
 
 use crate::app::App;
-use crate::machine::login::Cancelled;
 use crate::machine::signin::Agent;
+use crate::signin_page::{self, SignIn};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::State;
 use axum::http::header::{HOST, ORIGIN};
@@ -48,7 +49,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", MCP_PORT))
         .await
         .with_context(|| format!("listening on port {MCP_PORT}"))?;
-    axum::serve(listener, router(app)).await?;
+    axum::serve(listener, router(app.clone()).merge(signin_page::router(app))).await?;
     Ok(())
 }
 
@@ -109,11 +110,14 @@ async fn handle<T: Tools>(State(tools): State<Arc<T>>, headers: HeaderMap, body:
 /// Keeps web pages out: browsers send `Origin` on every POST (even from a localhost page)
 /// and agents' MCP clients never do; a local `Host` also blocks DNS rebinding.
 fn from_local_process(headers: &HeaderMap) -> bool {
-    !headers.contains_key(ORIGIN)
-        && headers.get(HOST).and_then(|h| h.to_str().ok()).is_some_and(|host| {
-            url::Url::parse(&format!("http://{host}"))
-                .is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1")))
-        })
+    !headers.contains_key(ORIGIN) && local_host(headers).is_some()
+}
+
+/// The request's `Host`, if it is this computer's own.
+pub(crate) fn local_host(headers: &HeaderMap) -> Option<&str> {
+    let host = headers.get(HOST)?.to_str().ok()?;
+    let url = url::Url::parse(&format!("http://{host}")).ok()?;
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1")).then_some(host)
 }
 
 /// The response to a JSON-RPC message; none for notifications.
@@ -263,8 +267,9 @@ fn tool_list() -> Value {
         ),
         tool(
             "sign_in_agent",
-            "Signs a coding agent in on a machine with the vendor's own login. Opens the sign-in page in \
-             the user's browser on this computer; the user must click Authorize there, so tell them to. \
+            "Signs a coding agent in on a machine with the vendor's own login. Opens a page in the user's \
+             browser on this computer and returns at once: the page waits, however long, until the user \
+             clicks Sign in there and authorizes, so tell them to. Call it once per machine and agent. \
              The credential is created on the machine; this computer's logins are not touched.",
             json!({
                 "machine": machine,
@@ -279,8 +284,8 @@ fn tool_list() -> Value {
         tool(
             "turn_on_connect",
             "Turns on T3 Connect on a machine, so the user's other devices (the T3 Code phone app, a \
-             browser) reach it with their T3 account. Opens T3's sign-in page in the user's browser on \
-             this computer; the user must approve it there, so tell them to. Restarts T3 on the \
+             browser) reach it with their T3 account. Opens a page in the user's browser on this computer and \
+             returns at once: the page waits until the user clicks Sign in there, so tell them to. Restarts T3 on the \
              machine, so it refuses while an agent works there or waits on the user. A sleeping machine still wakes only \
              through t3boat on this computer.",
             json!({ "machine": machine }),
@@ -340,16 +345,8 @@ impl Call {
                 "Creating {name}, about a minute. list_machines shows its progress; agents can work on it once \
                  link.on is true there."
             ),
-            Self::SignInAgent { machine, agent } => format!(
-                "The {agent} sign-in for {machine} is open in the browser; the user must click Authorize. \
-                 list_machines shows {agent} signed in under agents once done."
-            ),
             Self::AddProject { machine, project } => format!(
                 "Still cloning {project} onto {machine}; list_machines shows its progress under the machine's projects."
-            ),
-            Self::TurnOnConnect { machine } => format!(
-                "T3's sign-in page for {machine} is open in the browser; the user must approve it. \
-                 list_machines shows connect: true once other devices can reach it."
             ),
             _ => "Still running in the background; list_machines shows the machine's state.".into(),
         }
@@ -362,10 +359,7 @@ impl Tools for App {
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Detached, so a client that gives up does not cancel the work halfway.
         tokio::spawn(async move {
-            // A sign-in the user cancelled needs no telling.
-            if let Err(Err(e)) = tx.send(run(&self, call).await)
-                && !e.is::<Cancelled>()
-            {
+            if let Err(Err(e)) = tx.send(run(&self, call).await) {
                 tracing::warn!("tool call the client stopped waiting for: {e:#}");
                 self.shared.notify(NAME, crate::boat::plain(&e));
             }
@@ -424,13 +418,22 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
                 bail!("agent must be claudeAgent or codex");
             };
             let m = app.machine(&machine)?;
-            m.sign_in(agent).await?;
-            format!("{} is signed in on {}.", agent.name(), m.record().name)
+            crate::app::open_url(&signin_page::url(&m.id(), SignIn::Agent(agent)))?;
+            let (agent, id, name) = (agent.name(), agent.instance_id(), m.record().name);
+            format!(
+                "A page to sign {agent} in on {name} is open in the user's browser. It waits until they click Sign in \
+                 there and authorize, so ask them to. list_machines then shows {id} signed in under {name}'s agents."
+            )
         }
         Call::TurnOnConnect { machine } => {
             let m = app.machine(&machine)?;
-            m.turn_on_connect().await?;
-            format!("T3 Connect is on for {}: the user finds it in T3 Code on their phone or in a browser, signed in to the same T3 account.", m.record().name)
+            crate::app::open_url(&signin_page::url(&m.id(), SignIn::Connect))?;
+            format!(
+                "A page to turn on T3 Connect for {} is open in the user's browser. It waits until they click Sign in there \
+                 and approve, so ask them to. list_machines shows connect: true once other devices can reach it: the user \
+                 finds it in T3 Code on their phone or in a browser, signed in to the same T3 account.",
+                m.record().name
+            )
         }
         Call::MachineDetails { machine } => serde_json::to_string(&app.details(&machine)?)?,
         Call::SetAutoSleep { machine, on } => {

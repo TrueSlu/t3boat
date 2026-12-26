@@ -4,6 +4,7 @@
 use crate::boat::{Boat, Starts};
 use crate::machine::disk::DiskView;
 use crate::machine::link::LinkView;
+use crate::machine::login::OpenPage;
 use crate::machine::{provision, signin, Event, MachineRuntime, Power, Shared, WatchdogPhase};
 use crate::proxy;
 use crate::store::{Doomed, LeftInT3, Settings, Spend, State, Store};
@@ -563,6 +564,20 @@ impl App {
             .into_iter()
             .find(|m| m.id() == machine || m.record().name.eq_ignore_ascii_case(machine))
             .ok_or_else(|| anyhow!("no machine {machine}"))
+    }
+
+    /// Signs `agent` in on `machine`. Codex's login always comes back to the same port on this
+    /// computer: one machine at a time.
+    pub async fn sign_in(&self, machine: &MachineRuntime, agent: signin::Agent, open: OpenPage) -> Result<()> {
+        if agent == signin::Agent::Codex {
+            let signing_in = |m: &Arc<MachineRuntime>| {
+                m.id() != machine.id() && m.login_view().is_some_and(|l| l.instance_id.as_deref() == Some(agent.instance_id()))
+            };
+            if let Some(other) = self.machines().into_iter().find(signing_in) {
+                bail!("the Codex sign-in on {} is still open; finish it, or cancel it in t3boat, first", other.record().name);
+            }
+        }
+        machine.sign_in(agent, open).await
     }
 
     pub fn settings(&self) -> Settings {

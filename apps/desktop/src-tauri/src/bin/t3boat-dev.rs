@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use t3boat_lib::app::{self, App, Setup};
+use t3boat_lib::machine::login::in_new_tab;
 use t3boat_lib::machine::Event;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -64,7 +65,7 @@ async fn command(app: &Arc<App>, words: &[String]) -> anyhow::Result<()> {
         Some("upgrade") => app.machine(&arg(1))?.upgrade_if_needed().await?,
         Some("wake") => app.machine(&arg(1))?.ensure_awake("t3boat-dev").await?,
         Some("sleep") => app.machine(&arg(1))?.sleep_now().await?,
-        Some("connect") => app.machine(&arg(1))?.turn_on_connect().await?,
+        Some("connect") => app.machine(&arg(1))?.turn_on_connect(in_new_tab()).await?,
         Some("keep") => app.machine(&arg(1))?.keep_awake(words.get(2).map(|m| m.parse()).transpose()?).await?,
         Some("delete") => app.delete_machine(&*app.machine(&arg(1))?, arg(2) == "discard").await?,
         Some("costs") => {
