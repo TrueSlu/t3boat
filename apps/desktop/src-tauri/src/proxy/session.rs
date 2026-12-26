@@ -63,6 +63,7 @@ enum Internal {
 
 pub async fn run(machine: Arc<MachineRuntime>, socket: WebSocket, client_query: String) {
     tracing::info!("T3 Code connected to {}", machine.id());
+    let _connected = machine.connect();
     let (down, mut down_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut s = Session {

@@ -11,8 +11,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// What the user sees its sign-in as.
-const CONNECT: &str = "T3 Connect";
+/// What the user sees its sign-in as: it is their own T3 account's, not the machine's.
+const CONNECT: &str = "T3 account";
 /// For `t3 connect login` to reach its sign-in.
 const URL_TIMEOUT: Duration = Duration::from_secs(120);
 /// T3's device sign-in lasts 10 minutes, then `t3 connect login` fails by itself.
@@ -42,6 +42,11 @@ impl MachineRuntime {
     }
 
     async fn connect_setup(&self) -> Result<()> {
+        // Its name comes with this app's scripts, and T3 Connect registers it under the name it
+        // has then. Without them it still works, as "box-node-…".
+        if let Err(e) = self.upgrade(None).await {
+            tracing::warn!("naming {} for T3 Connect: {e:#}", self.id());
+        }
         // Signed in first, cancellable: `t3 up` then finds the sign-in and asks nothing, and is
         // never stopped between saving the link and restarting T3 with it.
         self.run_login_job(self.connect_login_script(), |job| self.follow_connect_login(job)).await?;

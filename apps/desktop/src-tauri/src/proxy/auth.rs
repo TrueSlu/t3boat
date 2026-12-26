@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const PAIRING_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long T3 Code has to accept a machine it was asked to add.
+pub const PAIRING_TTL: Duration = Duration::from_secs(15 * 60);
 const TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 
 pub fn random_token() -> String {
@@ -29,27 +30,25 @@ pub enum TicketUse {
 
 #[derive(Default)]
 pub struct Auth {
-    pairing: Mutex<Option<(String, Instant)>>,
+    /// The codes not yet used and when each expires. Asking again leaves the earlier ones good: T3
+    /// Code may still show the question that carries one.
+    pairing: Mutex<HashMap<String, Instant>>,
     tickets: Mutex<HashMap<String, (TicketUse, Instant)>>,
 }
 
 impl Auth {
     pub fn new_pairing_code(&self) -> String {
         let code = random_token();
-        *self.pairing.lock().unwrap() = Some((code.clone(), Instant::now() + PAIRING_TTL));
+        let now = Instant::now();
+        let mut codes = self.pairing.lock().unwrap();
+        codes.retain(|_, expires| *expires > now);
+        codes.insert(code.clone(), now + PAIRING_TTL);
         code
     }
 
     /// One-time: a code works once.
     pub fn redeem_pairing_code(&self, code: &str) -> bool {
-        let mut slot = self.pairing.lock().unwrap();
-        match slot.as_ref() {
-            Some((c, exp)) if c == code && Instant::now() < *exp => {
-                *slot = None;
-                true
-            }
-            _ => false,
-        }
+        self.pairing.lock().unwrap().remove(code).is_some_and(|expires| Instant::now() < expires)
     }
 
     pub fn issue_ticket(&self, opens: TicketUse) -> (String, Duration) {
@@ -93,6 +92,16 @@ mod tests {
         assert_eq!(token_in("Bearer abc").as_deref(), Some("abc"));
         assert_eq!(token_in("DPoP abc").as_deref(), Some("abc"));
         assert_eq!(token_in("Basic abc"), None);
+    }
+
+    #[test]
+    fn asking_again_keeps_the_earlier_code_good() {
+        let auth = Auth::default();
+        let (first, second) = (auth.new_pairing_code(), auth.new_pairing_code());
+        assert!(auth.redeem_pairing_code(&first), "T3 Code may still show the first question");
+        assert!(!auth.redeem_pairing_code(&first), "a code works once");
+        assert!(auth.redeem_pairing_code(&second));
+        assert!(!auth.redeem_pairing_code("made up"));
     }
 
     #[test]

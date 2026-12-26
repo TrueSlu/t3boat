@@ -1,6 +1,7 @@
 // Browser-only stand-in for the Tauri backend so `bun run dev` works without Tauri.
 // URL params shape the starting state: ?setup=installBoat|signInBoat|installT3|starting
 // ?machines=0|many|<count>  ?busy=1  ?mcp=mixed (Claude Code added, Codex not installed)
+// ?left=1 (a deleted machine is still in T3 Code)  ?t3=changed (T3 Code changed what t3boat reads)
 // ?projects=0|error (T3 Code has no projects with a remote / listing them fails)
 // ?ready=1 (a new machine comes up in T3 Code with its agents signed in and acme on it, as the website shows it)
 import type { Backend } from "./api";
@@ -11,9 +12,10 @@ const params = new URLSearchParams(location.search);
 
 type Seed = Omit<
   MachineView,
-  "wakeError" | "countdown" | "agents" | "needsSignIn" | "login" | "t3Version" | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect"
+  | "wakeError" | "stuck" | "countdown" | "address" | "asked" | "connected" | "link" | "agents" | "needsSignIn" | "login" | "t3Version"
+  | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect" | "disk"
 > &
-  Partial<Pick<MachineView, "wakeError" | "countdown" | "agents" | "needsSignIn" | "projects" | "connect">>;
+  Partial<Pick<MachineView, "wakeError" | "stuck" | "countdown" | "asked" | "connected" | "link" | "agents" | "needsSignIn" | "projects" | "connect" | "disk">>;
 /** T3's default Claude and Codex instances (those t3boat signs in), both signed in or neither. */
 const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> => ({
   agents: [
@@ -22,9 +24,17 @@ const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> 
   ],
   needsSignIn: !signedIn,
 });
+const NOT_LINKED = { on: false, working: false, error: null };
+const LINKED = { ...NOT_LINKED, on: true };
+let port = 47731;
 const machine = (m: Seed): MachineView => ({
   wakeError: null,
+  stuck: false,
   countdown: null,
+  address: `http://localhost:${port++}`,
+  asked: false,
+  connected: m.paired,
+  link: m.paired ? LINKED : NOT_LINKED,
   ...agents(true),
   login: null,
   t3Version: "0.0.21",
@@ -33,6 +43,7 @@ const machine = (m: Seed): MachineView => ({
   keepAwakeForever: false,
   waiting: false,
   connect: false,
+  disk: { usedGb: 21, limitGb: 76, level: "ok" },
   ...m,
 });
 
@@ -96,6 +107,39 @@ const manyExtra: MachineView[] = [
     wakeError: "Boat's limit on machine starts is reached for now. Try again later.",
     paired: true,
   }),
+  machine({
+    id: "sb_aa04",
+    name: "monorepo",
+    size: "default",
+    state: "asleep",
+    detail: "Asleep",
+    wakeError: "Its disk is too full to wake: 79.3 GB, and Boat fits 76 GB on this size. A larger size may still fit it; otherwise delete it and start a new one.",
+    stuck: true,
+    paired: true,
+    connected: false,
+    disk: { usedGb: 79, limitGb: 76, level: "critical" },
+  }),
+  machine({
+    id: "sb_aa05",
+    name: "builds",
+    size: "default",
+    state: "idle",
+    ...idle(),
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    disk: { usedGb: 73, limitGb: 76, level: "critical" },
+  }),
+  machine({
+    id: "sb_aa06",
+    name: "nightly",
+    size: "default",
+    state: "asleep",
+    detail: "Asleep · free",
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    link: { ...NOT_LINKED, error: "T3 Code did not answer in time." },
+    disk: { usedGb: 66, limitGb: 76, level: "high" },
+  }),
   machine({ id: "sb_aa03", name: "old-spike", size: "small", state: "missing", detail: "Deleted on Boat", paired: true }),
   machine({ id: "", name: "new-api", size: "default", state: "creating", detail: "Installing T3 server…", paired: false }),
 ];
@@ -127,6 +171,8 @@ function seed(): UiState {
     signInCode: params.get("busy") === "1" && params.get("setup") === "signInBoat" ? "XM22-RFXJ" : null,
     account: { identifier: "you@example.com", plan: "Pro" },
     machines: structuredClone(machines),
+    leftInT3: params.get("left") === "1" ? [{ name: "old-spike", address: "http://localhost:47750" }] : [],
+    t3: params.get("t3") === "changed" ? { version: "0.1.18", broken: ["agent access", "your projects"] } : { version: "0.1.16", broken: [] },
     costs: { today: 0.42, month: 12.8, startsToday: 3, startsLimit: 50 },
     settings: { startAtLogin: true },
     mcp: params.get("mcp") === "mixed" ? { claudeCode: true, codex: null } : { claudeCode: false, codex: false },
@@ -176,6 +222,23 @@ function create(): MockBackend {
     return m;
   };
 
+  /** T3 Code asks to add it, and the user says yes a while later; then its agents may use it. */
+  const ask = async (id: string) => {
+    await wait(1200);
+    patch(id, { asked: true });
+    setTimeout(() => {
+      const m = state.machines.find((x) => x.id === id);
+      if (!m) return;
+      patch(id, { asked: false, connected: true, ...(m.paired ? {} : { paired: true, ...(m.state === "idle" ? idle() : {}) }) });
+      if (!m.link.on) void link(id);
+    }, 5000);
+  };
+  const link = async (id: string) => {
+    patch(id, { link: { ...NOT_LINKED, working: true } });
+    await wait(1800);
+    if (state.machines.some((m) => m.id === id)) patch(id, { link: LINKED });
+  };
+
   /** Each machine's latest sign-in: a cancelled one's steps must not run on into the next. */
   const logins = new Map<string, symbol>();
   /** A browser sign-in as the backend runs it: waking, its page opening, the user approving, putting it to use. False once cancelled. */
@@ -218,13 +281,14 @@ function create(): MockBackend {
               state: "idle",
               ...idle(),
               ...(params.get("ready") === "1"
-                ? { paired: true, projects: projects?.length ? [] : [onMachine("acme", "github.com/you/acme")] }
-                : agents(false)),
+                ? { paired: true, connected: true, link: LINKED, projects: projects?.length ? [] : [onMachine("acme", "github.com/you/acme")] }
+                : { ...agents(false), asked: true }),
             }
           : m,
       );
       state.costs.startsToday += 1;
       emit();
+      if (params.get("ready") !== "1") void ask(id);
       for (const p of projects ?? []) await handlers.add_project({ id, projectId: p });
     },
 
@@ -251,7 +315,8 @@ function create(): MockBackend {
     },
 
     async wake_machine({ id }) {
-      find(id);
+      const m = find(id);
+      if (m.stuck) throw m.wakeError;
       patch(id, WAKING);
       await wait(2600);
       patch(id, { state: "idle", ...idle() });
@@ -293,7 +358,7 @@ function create(): MockBackend {
     },
 
     async turn_on_connect({ id }) {
-      if (!(await browserLogin(id, null, "T3 Connect"))) return false;
+      if (!(await browserLogin(id, null, "T3 account"))) return false;
       patch(id, { connect: true });
       return true;
     },
@@ -315,27 +380,43 @@ function create(): MockBackend {
 
     async open_machine({ id }) {
       const m = find(id);
-      if (!m.paired) {
-        await wait(1200);
-        patch(id, { paired: true, ...idle() });
-      }
+      if (!m.paired) await ask(id);
       // pretend the user finishes the agent sign-ins in T3 Code
       if (m.needsSignIn) setTimeout(() => patch(id, agents(true)), 4000);
     },
 
     async pair_machine({ id }) {
       find(id);
-      await wait(1200);
-      patch(id, { paired: true });
+      await ask(id);
+    },
+
+    async link_machine({ id }) {
+      find(id);
+      await link(id);
+    },
+
+    async open_t3() {
+      console.info("[mock] open_t3");
+    },
+
+    async open_log() {
+      console.info("[mock] open_log");
+    },
+
+    async removed_from_t3({ address }) {
+      state.leftInT3 = state.leftInT3.filter((x) => x.address !== address);
+      emit();
     },
 
     async delete_machine({ id, discard }) {
-      if (find(id).state === "working" && !discard) {
+      const m = find(id);
+      if (m.state === "working" && !discard) {
         await wait(400);
         throw "work is still running on it (an agent or a build); wait for it to finish, or delete and discard";
       }
       await wait(500);
       state.machines = state.machines.filter((x) => x.id !== id);
+      if (m.paired && params.get("ready") !== "1") state.leftInT3 = [...state.leftInT3, { name: m.name, address: m.address }];
       emit();
     },
 

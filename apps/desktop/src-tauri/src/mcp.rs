@@ -34,8 +34,11 @@ const INSTRUCTIONS: &str = "t3boat runs remote T3 Code machines (Boat sandboxes)
 Machines sleep on their own when no agent works and wake when used; the user pays per minute awake. \
 Address a machine by its name or id from list_machines. \
 add_project puts one of the user's projects on a machine, as T3 Code's own \"Add to another machine\" \
-does. Each machine is also a linked environment of the user's T3 Code (t3_environment_links lists it): \
-work there with T3's own tools and that environmentId, e.g. delegate_task or t3_thread_launch.";
+does. A machine whose link.on is true in list_machines is also a linked environment of the user's T3 Code \
+(t3_environment_links lists it): work there with T3's own tools and that environmentId, e.g. delegate_task or \
+t3_thread_launch. link_machine links one that isn't. \
+Before you finish on a machine, delete what you built or downloaded there and nobody needs: one whose disk \
+passes disk.limitGb can never wake again. Delete a machine you created for a task once its work is pushed.";
 
 pub fn url() -> String {
     format!("http://127.0.0.1:{MCP_PORT}/mcp")
@@ -77,6 +80,7 @@ enum Call {
     SetAutoSleep { machine: String, on: bool },
     OpenInT3 { machine: String },
     AddToT3 { machine: String },
+    LinkMachine { machine: String },
     DeleteMachine {
         machine: String,
         #[serde(default)]
@@ -180,7 +184,10 @@ fn tool_list() -> Value {
         tool(
             "list_machines",
             "Lists the user's t3boat machines with id, size, state (working | idle | asleep | waking | \
-             sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError), its agents \
+             sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError; stuck: \
+             trying again can't help, its disk is too full), whether T3 Code has it (paired), asks the user to add it (asked) and \
+             is connected to it (connected), whether agents on this computer can work on it with T3's own tools (link.on, or why not \
+             in link.error), how full its disk is (disk: past limitGb it can never wake again), its agents \
              by instanceId and whether each is signed in there (agents), whether it needs a sign-in, as no agent there is \
              (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
              is being added), whether T3 Connect is on (connect), plus Boat costs today and this month and machine starts used \
@@ -190,8 +197,10 @@ fn tool_list() -> Value {
         ),
         tool(
             "create_machine",
-            "Creates a new remote machine with T3 Code on it. Takes about a minute. When it is ready, \
-             T3 Code shows the user a dialog to add it as a backend; tell the user to confirm it there. \
+            "Creates a new remote machine with T3 Code on it. Takes about a minute. Agents on this computer \
+             can work on it once link.on is true in list_machines, with nothing for the user to confirm. No \
+             agent is signed in there yet: sign_in_agent, which the user must approve. add_to_t3 is for a user \
+             who wants to open it in T3 Code themselves. \
              `projects` (ids from list_projects) are then added to it as add_project does.",
             json!({
                 "name": { "type": "string", "description": "Unique machine name" },
@@ -293,21 +302,29 @@ fn tool_list() -> Value {
         tool(
             "open_in_t3",
             "Shows the machine to the user in the T3 Code desktop app, on its most recent thread. If T3 \
-             Code doesn't have the machine yet, shows its dialog to add it instead.",
+             Code doesn't have the machine yet, it asks the user to add it instead.",
             json!({ "machine": machine }),
             &["machine"],
         ),
         tool(
             "add_to_t3",
-            "Shows T3 Code's dialog to add this machine again (e.g. after the user removed it there); \
-             the user confirms in T3 Code.",
+            "Has T3 Code ask the user to add this machine again (e.g. after the user removed it there). \
+             Its question names only the machine's address; the user confirms in T3 Code.",
+            json!({ "machine": machine }),
+            &["machine"],
+        ),
+        tool(
+            "link_machine",
+            "Links a machine into the user's T3 Code, so agents on this computer can work on it with T3's own \
+             tools (delegate_task, t3_thread_launch). Wakes it. Machines are linked on their own as they \
+             wake, so this is for one whose link.on is false in list_machines.",
             json!({ "machine": machine }),
             &["machine"],
         ),
         tool(
             "delete_machine",
             "Permanently deletes a machine and everything on it, including work not pushed anywhere. Ask \
-             the user first. Refuses while an agent or build is working there; `discard: true` deletes \
+             the user first, unless you created it for your own task and its work is pushed. Refuses while an agent or build is working there; `discard: true` deletes \
              anyway and loses that work.",
             json!({ "machine": machine, "discard": { "type": "boolean", "description": "Delete even while work runs" } }),
             &["machine"],
@@ -320,8 +337,8 @@ impl Call {
     fn pending(&self) -> String {
         match self {
             Self::CreateMachine { name, .. } => format!(
-                "Creating {name}, about a minute. list_machines shows its progress. When it is ready, \
-                 T3 Code asks the user to add it as a backend."
+                "Creating {name}, about a minute. list_machines shows its progress; agents can work on it once \
+                 link.on is true there."
             ),
             Self::SignInAgent { machine, agent } => format!(
                 "The {agent} sign-in for {machine} is open in the browser; the user must click Authorize. \
@@ -364,10 +381,11 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
         Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs() }).to_string(),
         Call::CreateMachine { name, size, projects } => {
-            let m = app.create_machine(&name, size.as_deref().unwrap_or("default"), projects).await?;
+            let m = app.create_machine(&name, size.as_deref().unwrap_or("default"), projects, false).await?;
+            let name = m.record().name;
             format!(
-                "Created {} ({}). T3 Code now asks the user to add it as a backend; tell them to confirm.",
-                m.record().name,
+                "Created {name} ({}). Agents can work on it once list_machines shows link.on; sign one in there first \
+                 (sign_in_agent). Delete it when its work is done and pushed.",
                 m.id()
             )
         }
@@ -412,7 +430,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         Call::TurnOnConnect { machine } => {
             let m = app.machine(&machine)?;
             m.turn_on_connect().await?;
-            format!("T3 Connect is on for {}: the user's other devices reach it with their T3 account.", m.record().name)
+            format!("T3 Connect is on for {}: the user finds it in T3 Code on their phone or in a browser, signed in to the same T3 account.", m.record().name)
         }
         Call::MachineDetails { machine } => serde_json::to_string(&app.details(&machine)?)?,
         Call::SetAutoSleep { machine, on } => {
@@ -431,7 +449,14 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         Call::AddToT3 { machine } => {
             let m = app.machine(&machine)?;
             app.pair(&m)?;
-            format!("T3 Code now asks the user to add {}; tell them to confirm.", m.record().name)
+            let name = m.record().name;
+            format!("T3 Code now asks the user \"Add the backend at {}?\": tell them that is {name} and to confirm.", m.address())
+        }
+        Call::LinkMachine { machine } => {
+            let m = app.machine(&machine)?;
+            m.link().await?;
+            let record = m.record();
+            format!("{} is linked: use environmentId {} with T3's tools.", record.name, record.environment_id)
         }
         Call::DeleteMachine { machine, discard } => {
             let m = app.machine(&machine)?;
@@ -441,7 +466,10 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             if record.client_tokens.is_empty() {
                 format!("Deleted {name}.")
             } else {
-                format!("Deleted {name}. T3 Code still lists it until the user removes it there, under Settings → Environments.")
+                format!(
+                    "Deleted {name}. T3 Code still lists it at {} until the user removes it there, under Settings → Environments.",
+                    m.address()
+                )
             }
         }
     })
@@ -567,7 +595,7 @@ mod tests {
     async fn lists_tools_and_rejects_unknown_methods() {
         let tools = rpc("tools/list", json!({})).await["result"]["tools"].clone();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(names.contains(&"sign_in_agent") && names.contains(&"delete_machine"));
         assert_eq!(rpc("ping", json!({})).await["result"], json!({}));
         assert_eq!(rpc("resources/list", json!({})).await["error"]["code"], -32601);

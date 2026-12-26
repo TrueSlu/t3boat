@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 pub struct LoginView {
     /// The agent's T3 instance id, or none for T3 Connect.
     pub instance_id: Option<String>,
-    /// The agent's name, or "T3 Connect".
+    /// The agent's name, or "T3 account".
     pub name: String,
     pub step: LoginStep,
 }

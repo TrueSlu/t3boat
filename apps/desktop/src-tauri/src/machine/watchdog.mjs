@@ -14,7 +14,7 @@
 // stops the machine while it runs: one called off by use runs on, and could finish after the app's.
 
 import { createServer } from "node:http";
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { availableParallelism, homedir, userInfo } from "node:os";
@@ -597,6 +597,16 @@ function finishDrain() {
   else save();
 }
 
+/** The disk's use and size in bytes, as `df` counts them; null when it can't be read. */
+function diskUse() {
+  try {
+    const { blocks, bfree, bsize } = statfsSync("/");
+    return { used: (blocks - bfree) * bsize, total: blocks * bsize };
+  } catch {
+    return null;
+  }
+}
+
 function status() {
   return {
     phase,
@@ -617,6 +627,8 @@ function status() {
     sleepAfterSecs: config.sleepAfterSecs,
     nextDueAt,
     workDue: dueSoon(),
+    // Boat can't resume a sandbox whose disk outgrew its machine: the app warns ahead of that.
+    disk: diskUse(),
     // While stopping, it names the sequence the machine stops at: the proxy trusts its
     // capture only when they match.
     manifest: phase === "active" ? null : manifest,

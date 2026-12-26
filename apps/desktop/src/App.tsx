@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { call, errorText, useUiState } from "./api";
+import { call, errorText, usePanelSeen, useUiState } from "./api";
 import type { LocalProject, McpClient, MachineView, SetupAction, UiState } from "./types";
 import { machineKey, type Action, type LoginAction } from "./machine";
 import { Ocean, type OceanBoat } from "./components/Ocean";
@@ -10,6 +10,7 @@ import { MachineDetails } from "./components/MachineDetails";
 import { SetupView } from "./components/SetupView";
 import { Costs } from "./components/Costs";
 import { Icon } from "./components/Icons";
+import { Notices } from "./components/Notices";
 
 /** "machine:<id>" = that machine's details */
 type View = "list" | "new" | "settings" | `machine:${string}`;
@@ -21,11 +22,13 @@ interface Toast {
 
 function useToast() {
   const [toast, setToast] = useState<Toast | null>(null);
+  // Most come up while the user is in the browser or in T3 Code: they stay until seen.
+  const seen = usePanelSeen();
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || !seen) return;
     const t = setTimeout(() => setToast(null), toast.tone === "error" ? 6000 : 4000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, seen]);
   const show = useCallback((text: string, tone: Toast["tone"] = "error") => setToast({ id: Date.now(), text, tone }), []);
   return { toast, show, dismiss: () => setToast(null) };
 }
@@ -137,7 +140,7 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
     const [running, done] =
       l.cmd === "sign_in_agent"
         ? [call("sign_in_agent", { id: m.id, instanceId: l.agent.instanceId }), `${l.agent.name} is signed in on ${m.name}`]
-        : [call("turn_on_connect", { id: m.id }), `${m.name} is reachable from your other devices`];
+        : [call("turn_on_connect", { id: m.id }), `${m.name} is on your phone and in the browser`];
     running.then(
       (finished) => finished && toast(done, "info"),
       (e) => toast(`${m.name}: ${errorText(e)}`),
@@ -162,7 +165,6 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
   const act = (m: MachineView, a: Action) =>
     track(m, a.busy, async () => {
       const key = machineKey(m);
-      const acceptHint = () => toast(`Switch to T3 Code to accept "${m.name}"`, "info");
       switch (a.cmd) {
         case "delete_machine":
           setDeleteErrors((d) => without(d, key));
@@ -181,11 +183,12 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
           return;
         case "open_machine":
           await call("open_machine", { id: m.id, thread: a.thread });
-          if (!m.paired) acceptHint();
+          return;
+        case "open_t3":
+          await call("open_t3", undefined);
           return;
         default:
           await call(a.cmd, { id: m.id });
-          if (a.cmd === "pair_machine") acceptHint();
       }
     });
 
@@ -239,11 +242,17 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
             })
           }
           onAddMcp={addMcp}
+          onOpenLog={() => call("open_log", undefined).catch((e) => toast(errorText(e)))}
           onQuit={() => call("quit_app", undefined).catch((e) => toast(errorText(e)))}
           onBack={back}
         />
       ) : (
         <div className="view">
+          <Notices
+            state={state}
+            onOpenT3={() => call("open_t3", undefined).catch((e) => toast(errorText(e)))}
+            onRemoved={(address) => call("removed_from_t3", { address }).catch((e) => toast(errorText(e)))}
+          />
           {state.machines.length === 0 ? (
             <div className="empty">
               <h1 className="display">No machines yet</h1>

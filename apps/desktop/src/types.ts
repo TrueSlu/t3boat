@@ -19,8 +19,13 @@ export interface MachineView {
   state: MachineState;
   detail: string;
   wakeError: string | null; // why the last wake failed, in plain words, until one succeeds or T3 answers anyway; not while it wakes again
+  stuck: boolean; // that failure is for good: its disk is too full to wake
   countdown: Countdown | null; // set while `detail` counts down
   paired: boolean;
+  address: string; // "http://localhost:47731": all that T3 Code's question about adding it names
+  asked: boolean; // T3 Code asks the user to add it, or did in the last 15 min
+  connected: boolean; // T3 Code holds a connection to it now, asleep or not
+  link: MachineLink; // whether agents on this computer can work on it
   agents: AgentLogin[]; // its agents whose sign-in is known
   needsSignIn: boolean; // no agent there is signed in: offer a sign-in for those it `canSignIn`
   login: MachineLogin | null; // a browser sign-in t3boat runs there
@@ -30,6 +35,20 @@ export interface MachineView {
   keepAwakeForever: boolean; // kept awake until someone stops it: no auto sleep
   waiting: boolean; // an agent there waits on the user: a resize waits for the next sleep
   connect: boolean; // T3 Connect is on: the user's other devices reach it with their T3 account
+  disk: MachineDisk | null; // null until it ran since t3boat started
+}
+
+export interface MachineDisk {
+  usedGb: number;
+  limitGb: number; // past this it can't wake again
+  level: "ok" | "high" | "critical";
+}
+
+/** T3's "linked environment": what lets agents on this computer work on the machine. */
+export interface MachineLink {
+  on: boolean;
+  working: boolean; // being linked now
+  error: string | null; // why the last try failed, until one succeeds
 }
 
 /** An agent provider on a machine: T3's `instanceId` picks it, its display `name` (the user's to edit) shows it. */
@@ -46,7 +65,7 @@ export interface AgentLogin extends AgentRef {
 /** A sign-in t3boat runs on a machine: an agent's (`instanceId` as in `agents`), or T3 Connect's (`instanceId` null). */
 export interface MachineLogin {
   instanceId: string | null;
-  name: string; // the agent's display name, or "T3 Connect"
+  name: string; // the agent's display name, or "T3 account"
   // browser: its page is open, the user approves it there; finishing: signed in, no longer cancellable
   step: "waking" | "starting" | "browser" | "finishing";
 }
@@ -92,6 +111,8 @@ export interface UiState {
   signInCode: string | null;
   account: { identifier: string | null; plan: string | null } | null;
   machines: MachineView[];
+  leftInT3: { name: string; address: string }[]; // deleted machines T3 Code may still list
+  t3: { version: string | null; broken: string[] }; // broken: what t3boat can't read from this T3 Code version
   costs: { today: number; month: number; startsToday: number; startsLimit: number | null }; // null: no limit
   settings: Settings;
   sizes: Size[];
@@ -118,6 +139,10 @@ export interface Commands {
   sleep_machine: [{ id: string }, void];
   open_machine: [{ id: string; thread?: string }, void];
   pair_machine: [{ id: string }, void];
+  link_machine: [{ id: string }, void]; // wakes it
+  removed_from_t3: [{ address: string }, void]; // the user removed that deleted machine there
+  open_t3: [undefined, void];
+  open_log: [undefined, void]; // shows its folder
   delete_machine: [{ id: string; discard?: boolean }, void];
   resize_machine: [{ id: string; size: string }, void];
   keep_awake: [{ id: string; minutes: number | null }, void]; // null: until stopped; 0: stop

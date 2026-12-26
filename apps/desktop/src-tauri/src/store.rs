@@ -98,10 +98,22 @@ pub struct State {
     pub retired_ports: Vec<u16>,
     /// What to delete on Boat until Boat confirms each gone.
     pub doomed: Vec<Doomed>,
+    /// Deleted machines T3 Code may still list, until the user says they removed them there.
+    pub left_in_t3: Vec<LeftInT3>,
+    /// The user was told their Boat plan has no backups.
+    pub told_no_backups: bool,
     /// Older state files' sandboxes of creates still running, loaded into `doomed`. Never written:
     /// those go to `doomed` now, with their snapshot.
     #[serde(skip_serializing)]
     pub pending_sandboxes: Vec<String>,
+}
+
+/// A deleted machine as T3 Code's Settings → Environments still shows it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftInT3 {
+    pub name: String,
+    pub address: String,
 }
 
 /// A deleted machine's sandbox and saved snapshot, or those of a create that failed or never

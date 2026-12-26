@@ -32,17 +32,25 @@ fi
 # What was downloaded ahead is installed now, or passed over: its launcher would keep T3 from
 # pruning it.
 [ "$live" = 1 ] || rm -f "$boat_dir/staged/t3"
+# The machine's name, as T3 shows it everywhere it isn't reached through t3boat (T3 Connect, links):
+# without one, the sandbox's hostname ("box-node-…"). T3 follows the setting while it runs, so a
+# live upgrade renames it too; one the user gave it in T3 stays. `linkedEnvironmentsEnabled` is for
+# T3 before 0.1.16, which refuses links without it. Written whole, by a rename: T3 may be reading.
 settings="$HOME/.t3/userdata/settings.json"
-before="$(cat "$settings" 2>/dev/null || true)"
-node -e '
-  const fs = require("fs"), f = process.argv[1];
-  const s = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {};
+if [ "$(node -e '
+  const fs = require("fs"), [f, name] = process.argv.slice(1);
+  const before = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+  const s = before.trim() ? JSON.parse(before) : {};
   s.linkedEnvironmentsEnabled = true;
-  fs.writeFileSync(f, JSON.stringify(s, null, 2));
-' "$settings"
-[ "$before" = "$(cat "$settings")" ] || restart_t3=1
-# The machine's name, as other devices show it (T3 Connect, linked environments). T3 reads it
-# from here as it starts; without it, they show the sandbox's hostname.
+  if (!String(s.environmentName ?? "").trim()) s.environmentName = name;
+  const after = JSON.stringify(s, null, 2) + "\n";
+  if (JSON.stringify(before.trim() ? JSON.parse(before) : {}) === JSON.stringify(s)) process.exit();
+  fs.writeFileSync(f + ".t3boat", after, { mode: 0o600 });
+  fs.renameSync(f + ".t3boat", f);
+  process.stdout.write("changed");
+' "$settings" "$name")" = changed ]; then restart_t3=1; fi
+# The same for T3 before it had that setting, which reads the name from here as it starts. Boat
+# keeps nothing outside the home folder across a stop, so it is written again on each upgrade.
 machine_info="PRETTY_HOSTNAME=$name"
 if [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
   echo "$machine_info" | sudo tee /etc/machine-info >/dev/null

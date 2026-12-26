@@ -14,11 +14,25 @@ use crate::process::command;
 const BUNDLE_ID: &str = "com.t3tools.t3code";
 
 /// An environment linked into the desktop app's T3 server.
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Link {
     pub environment_id: String,
     pub expires_at: chrono::DateTime<chrono::Utc>,
+    /// The addresses it is reached at.
+    pub urls: Vec<String>,
+    /// The ceiling for what agents here may do there.
+    pub access: String,
+}
+
+impl Link {
+    /// It goes through the proxy on `port`. One made another way (T3 Connect's relay) finds
+    /// nobody while the machine sleeps, and can't wake it.
+    pub fn through(&self, port: u16) -> bool {
+        self.urls.iter().filter_map(|u| url::Url::parse(u).ok()).any(|u| {
+            u.port() == Some(port) && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        })
+    }
 }
 
 /// T3 Code's data directory.
@@ -80,7 +94,7 @@ impl T3Desktop {
         text.split_whitespace()
             .find_map(|w| w.strip_prefix('v'))
             .map(str::to_owned)
-            .ok_or_else(|| anyhow!("unexpected t3 --version output: {text}"))
+            .ok_or_else(|| anyhow!("unexpected t3 --version output: {text}").context(Unreadable))
     }
 
     /// Runs the CLI's `environment` command: links live in the desktop app's database, which the
@@ -93,23 +107,14 @@ impl T3Desktop {
             .await
             .context("running t3 environment")?;
         if !out.status.success() {
-            bail!("t3 environment {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+            bail!("{}", cli_error(&String::from_utf8_lossy(&out.stderr), &String::from_utf8_lossy(&out.stdout)));
         }
         Ok(out.stdout)
     }
 
-    /// Whether linked environments are on in T3 Code (Settings → Labs): its own switch for
-    /// letting agents here work on other machines.
-    pub fn links_enabled(&self) -> bool {
-        let settings = home().and_then(|h| Ok(std::fs::read(h.join("userdata").join("settings.json"))?));
-        settings
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|s| s["linkedEnvironmentsEnabled"] == true)
-    }
-
     pub async fn links(&self) -> Result<Vec<Link>> {
-        Ok(serde_json::from_slice(&self.environment(&["list", "--json"]).await?)?)
+        let out = self.environment(&["list", "--json"]).await?;
+        serde_json::from_slice(&out).map_err(|e| anyhow::Error::from(e).context(Unreadable))
     }
 
     /// Links the environment answering at `url`, with a one-time pairing code from it. `access`
@@ -143,7 +148,7 @@ impl T3Desktop {
     /// pinned first, then most recently used. Asks for the trimmed snapshot T3's own client
     /// loads: every project, without the thousands of old threads (MBs, seconds) this ignores.
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        let shell = self
+        let shell: Value = self
             .authorized(|origin, token| async move {
                 let res = reqwest::Client::new()
                     .get(format!("{origin}/api/orchestration/shell"))
@@ -159,6 +164,9 @@ impl T3Desktop {
                 Ok(res.error_for_status()?.json::<Value>().await?)
             })
             .await?;
+        if !shell["projects"].is_array() {
+            return Err(Unreadable.into());
+        }
         Ok(projects::cloneable(&shell))
     }
 
@@ -237,6 +245,25 @@ impl T3Desktop {
     }
 }
 
+/// What the T3 CLI said went wrong, without its "ERROR" heading.
+fn cli_error(stderr: &str, stdout: &str) -> String {
+    let text = if stderr.trim().is_empty() { stdout } else { stderr };
+    let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "ERROR").collect();
+    if said.is_empty() { "T3 Code gave no reason".to_owned() } else { said.join(" ") }
+}
+
+/// T3 Code answered, but not in the shape t3boat knows: it changed.
+#[derive(Debug)]
+pub struct Unreadable;
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this T3 Code version answers in a way t3boat can't read")
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 /// The desktop server turned the session down.
 #[derive(Debug)]
 struct Unauthorized;
@@ -259,6 +286,30 @@ fn local_origin() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_counts_only_through_the_proxy() {
+        // As `t3 environment list --json` prints them in T3 0.1.16.
+        let links: Vec<Link> = serde_json::from_value(json!([
+            {"environmentId": "a", "label": "skiff", "urls": ["http://localhost:47732"], "access": "full-access",
+             "linkedAt": "2026-12-01T09:00:00.000Z", "expiresAt": "2026-12-31T09:00:00.000Z",
+             "lastReachedAt": null, "lastError": null, "status": "reachable"},
+            {"environmentId": "b", "label": "box-node-3c4d", "urls": ["https://prod-1a2b.t3coderelay.com"],
+             "access": "full-access", "linkedAt": "2026-12-01T09:00:00.000Z", "expiresAt": "2026-12-31T09:00:00.000Z",
+             "lastReachedAt": null, "lastError": null, "status": "unreachable"},
+        ]))
+        .unwrap();
+        assert!(links[0].through(47732));
+        assert!(!links[0].through(47733), "another machine's port");
+        assert!(!links[1].through(47733), "T3 Connect's relay");
+    }
+
+    #[test]
+    fn cli_errors_read_without_their_heading() {
+        assert_eq!(cli_error("\nERROR\n  http://localhost:1 did not answer.\n", ""), "http://localhost:1 did not answer.");
+        assert_eq!(cli_error("", "\nERROR\n  no\n"), "no");
+        assert_eq!(cli_error("", ""), "T3 Code gave no reason");
+    }
 
     /// Against the running desktop app, with t3boat's own session file:
     /// `cargo test reads_the_desktop_projects -- --ignored --nocapture`.

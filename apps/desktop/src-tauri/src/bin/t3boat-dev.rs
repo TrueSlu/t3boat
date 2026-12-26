@@ -1,6 +1,6 @@
 //! Headless driver for development: runs the app model and proxies without the tray.
 //! Reads commands from stdin: list | create <name> [size] | pair <id> | wake <id> | sleep <id> |
-//! keep <id> [minutes] (keep awake; none: until stopped, 0 ends it) | connect <id> | delete <id> | costs
+//! link <id> | check | keep <id> [minutes] (keep awake; none: until stopped, 0 ends it) | connect <id> | delete <id> | costs
 
 use std::sync::Arc;
 use t3boat_lib::app::{self, App, Setup};
@@ -50,12 +50,14 @@ async fn command(app: &Arc<App>, words: &[String]) -> anyhow::Result<()> {
     match words.first().map(String::as_str) {
         Some("list") => {
             for v in app.views() {
-                println!("{} {} [{:?}] {} paired={}", v.id, v.name, v.state, v.detail, v.paired);
+                println!("{} {} [{:?}] {} paired={} connected={} link={:?}", v.id, v.name, v.state, v.detail, v.paired, v.connected, v.link);
             }
         }
+        Some("check") => println!("{:?}", app.t3_check()),
+        Some("link") => app.machine(&arg(1))?.link().await?,
         Some("create") => {
             let size = words.get(2).cloned().unwrap_or_else(|| "small".into());
-            let m = app.create_machine(&arg(1), &size, Vec::new()).await?;
+            let m = app.create_machine(&arg(1), &size, Vec::new(), true).await?;
             println!("CREATED {} on port {}", m.id(), m.record().local_port);
         }
         Some("pair") => app.pair(&*app.machine(&arg(1))?)?,

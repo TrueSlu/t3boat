@@ -6,7 +6,8 @@ use crate::boat::Boat;
 use crate::machine::provision::{SizeInfo, SIZES};
 use crate::machine::Event;
 use crate::mcp;
-use crate::store::Settings;
+use crate::store::{LeftInT3, Settings};
+use crate::t3check::T3Check;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,6 +88,9 @@ struct UiState {
     sign_in_code: Option<String>,
     account: Option<Account>,
     machines: Vec<MachineView>,
+    /// Deleted machines T3 Code may still list.
+    left_in_t3: Vec<LeftInT3>,
+    t3: T3Check,
     costs: Costs,
     settings: Settings,
     sizes: &'static [SizeInfo],
@@ -107,6 +111,8 @@ impl Ui {
             sign_in_code: setup.sign_in_code,
             account: self.account.lock().unwrap().clone(),
             machines: app.as_ref().map(|a| a.views()).unwrap_or_default(),
+            left_in_t3: app.as_ref().map(|a| a.left_in_t3()).unwrap_or_default(),
+            t3: app.as_ref().map(|a| a.t3_check()).unwrap_or_default(),
             costs: app.as_ref().map(|a| a.costs()).unwrap_or_default(),
             settings: app.as_ref().map(|a| a.settings()).unwrap_or_default(),
             sizes: SIZES,
@@ -220,6 +226,18 @@ async fn background(handle: AppHandle, app: Arc<App>) {
 
 fn notify(handle: &AppHandle, title: &str, body: &str) {
     let _ = handle.notification().builder().title(title).body(body).show();
+}
+
+/// How something that took a while ended, for a user whose panel hid meanwhile: a sign-in's
+/// browser or T3 Code came to the front. The panel shows it too, once opened.
+fn tell_if_hidden(handle: &AppHandle, machine: &str, outcome: Result<&str, &String>) {
+    if handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false)) {
+        return;
+    }
+    match outcome {
+        Ok(done) => notify(handle, machine, done),
+        Err(e) => notify(handle, &format!("{machine}: that didn't work"), e),
+    }
 }
 
 fn apply_autostart(handle: &AppHandle, on: bool) -> Result<(), tauri_plugin_autostart::Error> {
@@ -414,8 +432,12 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
 }
 
 #[tauri::command]
-async fn create_machine(ui: State<'_, Ui>, name: String, size: String, projects: Option<Vec<String>>) -> Res {
-    ui.app()?.create_machine(&name, &size, projects.unwrap_or_default()).await.map(drop).map_err(err)
+async fn create_machine(handle: AppHandle, ui: State<'_, Ui>, name: String, size: String, projects: Option<Vec<String>>) -> Res {
+    let created = ui.app()?.create_machine(&name, &size, projects.unwrap_or_default(), true).await.map(drop).map_err(err);
+    if let Err(e) = &created {
+        tell_if_hidden(&handle, &name, Err(e));
+    }
+    created
 }
 
 /// This computer's T3 projects that can go to a machine.
@@ -455,6 +477,32 @@ async fn pair_machine(ui: State<'_, Ui>, id: String) -> Res {
     app.pair(&machine).map_err(err)
 }
 
+/// Lets agents on this computer work on the machine; wakes it.
+#[tauri::command]
+async fn link_machine(ui: State<'_, Ui>, id: String) -> Res {
+    ui.app()?.machine(&id).map_err(err)?.link().await.map_err(err)
+}
+
+/// The user removed the deleted machine at `address` from T3 Code.
+#[tauri::command]
+fn removed_from_t3(ui: State<'_, Ui>, address: String) -> Res {
+    ui.app()?.removed_from_t3(&address);
+    Ok(())
+}
+
+/// Brings T3 Code forward.
+#[tauri::command]
+fn open_t3(ui: State<'_, Ui>) -> Res {
+    ui.app()?.shared.t3.activate().map_err(err)
+}
+
+/// Shows the folder with t3boat's log.
+#[tauri::command]
+fn open_log() -> Res {
+    let folder = log_dir().and_then(|dir| url::Url::from_directory_path(dir).ok()).ok_or("t3boat has no data folder")?;
+    app::open_url(folder.as_str()).map_err(err)
+}
+
 /// The id of the thread "Open" goes to; never wakes the machine.
 #[tauri::command]
 async fn latest_thread(ui: State<'_, Ui>, id: String) -> Res<Option<String>> {
@@ -470,17 +518,32 @@ fn get_machine_details(ui: State<'_, Ui>, id: String) -> Res<app::MachineDetails
 /// Signs an agent in on the machine through the vendor's own login in the browser. False when
 /// the user cancelled it.
 #[tauri::command]
-async fn sign_in_agent(ui: State<'_, Ui>, id: String, instance_id: String) -> Res<bool> {
+async fn sign_in_agent(handle: AppHandle, ui: State<'_, Ui>, id: String, instance_id: String) -> Res<bool> {
     let agent = crate::machine::signin::Agent::from_instance(&instance_id)
         .ok_or("this agent has to be signed in from T3 Code's settings")?;
-    finished(ui.app()?.machine(&id).map_err(err)?.sign_in(agent).await)
+    let machine = ui.app()?.machine(&id).map_err(err)?;
+    let result = finished(machine.sign_in(agent).await);
+    tell_sign_in(&handle, &machine.record().name, &format!("{} is signed in.", agent.name()), &result);
+    result
+}
+
+fn tell_sign_in(handle: &AppHandle, machine: &str, done: &str, result: &Res<bool>) {
+    match result {
+        Ok(true) => tell_if_hidden(handle, machine, Ok(done)),
+        Ok(false) => {}
+        Err(e) => tell_if_hidden(handle, machine, Err(e)),
+    }
 }
 
 /// Turns on T3 Connect there; resolves once other devices can reach it, after the user signed in
 /// to their T3 account in the browser. False when the user cancelled it.
 #[tauri::command]
-async fn turn_on_connect(ui: State<'_, Ui>, id: String) -> Res<bool> {
-    finished(ui.app()?.machine(&id).map_err(err)?.turn_on_connect().await)
+async fn turn_on_connect(handle: AppHandle, ui: State<'_, Ui>, id: String) -> Res<bool> {
+    let machine = ui.app()?.machine(&id).map_err(err)?;
+    let result = finished(machine.turn_on_connect().await);
+    let done = "It is in T3 Code on your phone and in the browser now, under the same T3 account.";
+    tell_sign_in(&handle, &machine.record().name, done, &result);
+    result
 }
 
 /// Ends the sign-in running there: its command resolves false.
@@ -601,10 +664,35 @@ fn quit_app(handle: AppHandle) {
     handle.exit(0);
 }
 
+/// Where the log is kept: the app's own data folder.
+fn log_dir() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("dev.t3boat.app"))
+}
+
+/// A larger log starts over at launch; the one before it is kept as `t3boat.old.log`.
+const LOG_MAX: u64 = 5 * 1024 * 1024;
+
+/// Appends to `t3boat.log`: a tray app has no terminal, and on Windows its output goes nowhere.
+fn log_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("t3boat.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
+        std::fs::rename(&path, dir.join("t3boat.old.log"))?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn start_log() {
+    let log = tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()));
+    // A development run logs to its terminal.
+    match log_dir().filter(|_| !cfg!(debug_assertions)).and_then(|dir| log_file(&dir).ok()) {
+        Some(file) => log.with_ansi(false).with_writer(Mutex::new(file)).init(),
+        None => log.init(),
+    }
+}
+
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
+    start_log();
     tauri::Builder::default()
         // Launching t3boat again, from an app launcher say, shows it.
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| open_panel(handle, None)))
@@ -620,6 +708,10 @@ pub fn run() {
             sleep_machine,
             open_machine,
             pair_machine,
+            link_machine,
+            removed_from_t3,
+            open_t3,
+            open_log,
             delete_machine,
             resize_machine,
             keep_awake,

@@ -3,8 +3,8 @@
 
 mod capture;
 mod connect;
-mod disk;
-mod link;
+pub mod disk;
+pub mod link;
 pub mod login;
 pub mod projects;
 pub mod provision;
@@ -12,18 +12,19 @@ pub mod signin;
 mod work;
 
 use crate::boat::{Boat, Resume, Sandbox};
-use crate::proxy::auth::Auth;
+use crate::proxy::auth::{Auth, PAIRING_TTL};
 use crate::proxy::cache::{self, Cache};
 use crate::proxy::classify;
 use crate::proxy::threads;
 use crate::proxy::upstream;
 use crate::store::{Machine, Settings};
-use crate::t3desktop::T3Desktop;
+use crate::t3desktop::{Link, T3Desktop};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch, Notify};
@@ -58,6 +59,7 @@ const LINK_CHECK: Duration = Duration::from_secs(10 * 60);
 const TRIAL_RENEW_LEAD: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// About as often as Boat is polled: retried until an answer shows the lifetime moved.
 const TRIAL_RENEW_RETRY: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Power {
@@ -134,6 +136,9 @@ pub struct WatchdogStatus {
     /// That is soon: the machine waits for it instead of sleeping.
     #[serde(default)]
     pub work_due: bool,
+    /// How full its disk is. Older watchdogs don't say.
+    #[serde(default)]
+    pub disk: Option<disk::DiskUse>,
     pub manifest: Option<Manifest>,
     /// When this app got the status: what its second counts are relative to.
     #[serde(skip, default = "SystemTime::now")]
@@ -160,6 +165,10 @@ pub struct Shared {
     pub saving: Mutex<HashSet<String>>,
     /// A machine started or stopped: costs and starts moved.
     pub costs_stale: Notify,
+    /// This computer's T3 links as last listed: `t3_links`.
+    pub links: tokio::sync::Mutex<Option<(Instant, Vec<Link>)>>,
+    /// The user was told their Boat plan has no backups: news once, not once per machine.
+    pub told_no_backups: AtomicBool,
 }
 
 impl Shared {
@@ -173,6 +182,15 @@ impl Shared {
     pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
         let _ = self.events.send(Event::Notify { title: title.into(), body: body.into() });
     }
+}
+
+/// Why a wake failed, in plain words.
+#[derive(Clone)]
+struct WakeFailure {
+    why: String,
+    at: Instant,
+    /// Trying again can't help: its disk no longer fits (`boat::disk_full`).
+    stuck: bool,
 }
 
 pub struct MachineRuntime {
@@ -201,8 +219,7 @@ pub struct MachineRuntime {
     /// When the watchdog was seen stopping the machine; cleared once Boat reports it stopped or
     /// the watchdog is active again.
     stop_seen: Mutex<Option<Instant>>,
-    /// The last failed wake: why, in plain words, and when.
-    wake_failure: Mutex<Option<(String, Instant)>>,
+    wake_failure: Mutex<Option<WakeFailure>>,
     /// Saving the snapshot failing, until a save succeeds.
     save_failure: Mutex<Option<disk::SaveFailure>>,
     /// Its T3 projects as last read, and those t3boat is adding.
@@ -210,6 +227,27 @@ pub struct MachineRuntime {
     adding: Mutex<Vec<projects::MachineProject>>,
     /// The browser sign-in t3boat runs there.
     login: Mutex<Option<login::Login>>,
+    /// When T3 Code was last asked to add it, until it does.
+    asked: Mutex<Option<Instant>>,
+    /// T3 Code's open sockets to it.
+    sockets: AtomicUsize,
+    link: Mutex<link::LinkView>,
+    /// One linking at a time: the run loop's and the user's.
+    linking: tokio::sync::Mutex<()>,
+    /// Its disk as last seen, kept while it sleeps.
+    disk: Mutex<Option<disk::DiskUse>>,
+    /// How full a disk the user was last told of.
+    disk_told: Mutex<disk::DiskLevel>,
+}
+
+/// T3 Code is connected to the machine for as long as this lives.
+pub struct Connected(Arc<MachineRuntime>);
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.sockets.fetch_sub(1, Ordering::Relaxed);
+        self.0.shared.changed();
+    }
 }
 
 impl MachineRuntime {
@@ -238,6 +276,12 @@ impl MachineRuntime {
             projects: Mutex::new(Vec::new()),
             adding: Mutex::new(Vec::new()),
             login: Mutex::new(None),
+            asked: Mutex::new(None),
+            sockets: AtomicUsize::new(0),
+            link: Mutex::default(),
+            linking: tokio::sync::Mutex::new(()),
+            disk: Mutex::new(None),
+            disk_told: Mutex::default(),
         };
         if let Some(shell) = shell {
             this.set_projects_from(&shell);
@@ -314,7 +358,44 @@ impl MachineRuntime {
 
     /// Why the last wake failed, until one succeeds or T3 answers anyway.
     pub fn wake_error(&self) -> Option<String> {
-        self.wake_failure.lock().unwrap().as_ref().map(|(e, _)| e.clone())
+        self.wake_failure.lock().unwrap().as_ref().map(|f| f.why.clone())
+    }
+
+    /// Its disk is too full for Boat to resume it: only the user trying again wakes it.
+    pub fn is_stuck(&self) -> bool {
+        self.wake_failure.lock().unwrap().as_ref().is_some_and(|f| f.stuck)
+    }
+
+    /// Where T3 Code reaches it: what its "Add the backend at …?" names.
+    pub fn address(&self) -> String {
+        format!("http://localhost:{}", self.record.read().unwrap().local_port)
+    }
+
+    /// T3 Code was asked to add it, or, with `false`, did.
+    pub fn set_asked(&self, asked: bool) {
+        *self.asked.lock().unwrap() = asked.then(Instant::now);
+        self.shared.changed();
+    }
+
+    /// T3 Code was asked to add it and can still say yes.
+    pub fn is_asked(&self) -> bool {
+        self.asked.lock().unwrap().is_some_and(|t| t.elapsed() < PAIRING_TTL)
+    }
+
+    pub fn disk_view(&self) -> Option<disk::DiskView> {
+        self.disk.lock().unwrap().map(disk::DiskUse::view)
+    }
+
+    /// Counts T3 Code as connected until the returned guard is dropped.
+    pub fn connect(self: &Arc<Self>) -> Connected {
+        self.sockets.fetch_add(1, Ordering::Relaxed);
+        self.shared.changed();
+        Connected(self.clone())
+    }
+
+    /// T3 Code holds a connection to it, asleep or not.
+    pub fn is_connected(&self) -> bool {
+        self.sockets.load(Ordering::Relaxed) > 0
     }
 
     /// A wake attempt runs, and publishes its own outcome.
@@ -448,10 +529,10 @@ impl MachineRuntime {
             bail!("the sandbox no longer exists on Boat");
         }
         // A wake that failed while this caller waited for it is this caller's too.
-        if let Some((e, at)) = self.wake_failure.lock().unwrap().clone()
-            && (at >= asked || cooldown && at.elapsed() < WAKE_COOLDOWN)
+        if let Some(f) = self.wake_failure.lock().unwrap().clone()
+            && (f.at >= asked || cooldown && (f.stuck || f.at.elapsed() < WAKE_COOLDOWN))
         {
-            return Err(anyhow!(e));
+            return Err(anyhow!(f.why));
         }
         // After a failed wake the whole wake runs again, even if T3 answers by now: it finishes
         // what that one left undone.
@@ -487,7 +568,8 @@ impl MachineRuntime {
                 if !was_failing {
                     self.shared.notify(format!("{} could not wake", self.record().name), msg.clone());
                 }
-                *self.wake_failure.lock().unwrap() = Some((msg, Instant::now()));
+                let stuck = crate::boat::disk_full(e).is_some();
+                *self.wake_failure.lock().unwrap() = Some(WakeFailure { why: msg, at: Instant::now(), stuck });
                 // Power lands where Boat has it, Running too: `recover` finishes the wake if T3
                 // answers later.
                 let _ = self.refresh_power().await;
@@ -898,6 +980,8 @@ impl MachineRuntime {
             return Ok(());
         }
         self.update_record(|m| m.size = size.to_owned());
+        // It may fit there: no longer held back from waking.
+        self.wake_failure.lock().unwrap().take_if(|f| f.stuck);
         if self.settled_power().await != Power::Running {
             return Ok(());
         }
@@ -965,6 +1049,10 @@ impl MachineRuntime {
         }
         if self.record.read().unwrap().next_due_at != s.next_due_at {
             self.update_record(|r| r.next_due_at = s.next_due_at);
+        }
+        if let Some(disk) = s.disk {
+            *self.disk.lock().unwrap() = Some(disk);
+            self.warn_disk(disk);
         }
         let manifest = s.manifest.clone();
         let phase = s.phase;
@@ -1132,7 +1220,7 @@ impl MachineRuntime {
                 Power::Stopped => overdue_stop_failed = false,
                 _ => {}
             }
-            if self.needs_keep_alive() && last_keep_alive.is_none_or(|t| t.elapsed() >= KEEP_ALIVE_RETRY) {
+            if self.needs_keep_alive() && !self.is_stuck() && last_keep_alive.is_none_or(|t| t.elapsed() >= KEEP_ALIVE_RETRY) {
                 // Boat keeps a stopped disk 14 days; a short wake renews it. The watchdog
                 // puts the machine back to sleep after the usual delay. With this app not
                 // running that long, the machine is restored from its snapshot instead.
@@ -1141,7 +1229,7 @@ impl MachineRuntime {
                     tracing::warn!("keep-alive wake for {}: {e:#}", self.id());
                 }
             }
-            let due = self.scheduled_wake().is_some_and(|due| chrono::Utc::now() >= due - DUE_LEAD);
+            let due = !self.is_stuck() && self.scheduled_wake().is_some_and(|due| chrono::Utc::now() >= due - DUE_LEAD);
             if due && last_due_wake.is_none_or(|t| t.elapsed() >= DUE_WAKE_RETRY) {
                 last_due_wake = Some(Instant::now());
                 if let Err(e) = self.ensure_awake("work due").await {
@@ -1207,7 +1295,7 @@ impl MachineRuntime {
                                     if !std::mem::replace(&mut overdue_stop_told, true) {
                                         self.shared.notify(
                                             format!("{} didn't go to sleep on its own", self.record().name),
-                                            "t3boat put it to sleep from this Mac. Its own stop failed; with this Mac off it may keep running.",
+                                            "t3boat put it to sleep from this computer. Its own stop failed; with this computer off it may keep running.",
                                         );
                                     }
                                 }
@@ -1296,7 +1384,8 @@ echo "$1" >> "$d/log"
 case "$1" in
   info) echo "{\"sandbox\":{\"id\":\"bx_a\",\"state\":\"$(cat "$d/state")\"}}" ;;
   resume) echo running > "$d/state"; echo '{}' ;;
-  scp) ;;
+  files) ;;
+  snapshot) echo '{"code":"plan_required","error":"Not in your plan.","requiredPlanDollars":100}' >&2; exit 1 ;;
   exec) printf '%s' "$8" > "$d/script"; printf '%s\n' '{"exitCode":0,"stdout":"{\"environmentId\":\"env\"}\n"}' ;;
   *) exit 1 ;;
 esac
@@ -1331,6 +1420,7 @@ esac
         machine: Arc<MachineRuntime>,
         dir: PathBuf,
         requests: Arc<Mutex<Vec<String>>>,
+        events: mpsc::UnboundedReceiver<Event>,
     }
 
     impl Drop for Woken {
@@ -1359,14 +1449,17 @@ esac
         }
         std::fs::write(dir.join("state"), "stopped").unwrap();
         let (url, requests) = serve_machine(busy).await;
+        let (sender, events) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             boat: Boat::at(dir.join("boat")),
             t3: T3Desktop::at(dir.join("t3")),
             settings: RwLock::new(Settings::default()),
-            events: mpsc::unbounded_channel().0,
+            events: sender,
             http: reqwest::Client::new(),
             saving: Mutex::default(),
             costs_stale: Notify::new(),
+            links: Default::default(),
+            told_no_backups: Default::default(),
         });
         let record = Machine {
             id: "bx_a".into(),
@@ -1391,7 +1484,7 @@ esac
         let machine = Arc::new(MachineRuntime::new(shared, record, dir.join("machine")));
         machine.ensure_awake("a test").await.unwrap();
         assert_eq!(machine.power(), Power::Running);
-        Woken { machine, dir, requests }
+        Woken { machine, dir, requests, events }
     }
 
     /// New scripts alone don't hold a wake up: the run loop applies them live. Nor does the
@@ -1409,7 +1502,7 @@ esac
     #[tokio::test]
     async fn wake_moves_to_the_desktop_version() {
         let w = wake("wake-version", "1.0", "older", "2.0", false).await;
-        assert_eq!(w.boat_calls(), ["info", "resume", "scp", "exec"]);
+        assert_eq!(w.boat_calls(), ["info", "resume", "files", "exec"]);
         assert!(w.requested("GET /status?fresh"));
         let record = w.machine.record();
         assert_eq!((record.t3_version.as_str(), record.provision_revision), ("2.0", provision::revision()));
@@ -1421,6 +1514,25 @@ esac
         let w = wake("wake-busy", "1.0", "older", "2.0", true).await;
         assert_eq!(w.boat_calls(), ["info", "resume"]);
         assert_eq!(w.machine.record().t3_version, "1.0");
+    }
+
+    /// Eight machines once meant eight warnings an hour after every start.
+    #[tokio::test]
+    async fn a_plan_without_backups_is_told_once() {
+        let mut w = wake("no-backups", "1.0", "older", "1.0", false).await;
+        let stop = chrono::Utc::now();
+        for _ in 0..2 {
+            w.machine.save_snapshot("bx_a".into(), stop).await;
+        }
+        let mut told = Vec::new();
+        while let Ok(event) = w.events.try_recv() {
+            if let Event::Notify { title, body } = event {
+                told.push((title, body));
+            }
+        }
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, "Your Boat plan has no backups");
+        assert!(told[0].1.starts_with("This needs Boat's $100 a month plan. "), "{}", told[0].1);
     }
 
     /// The desktop app's version downloads onto a running machine on another one, beside it: the

@@ -139,3 +139,11 @@
 .account-email:hover {
   color: var(--fg);
 }
+.setting-value.is-danger {
+  color: var(--danger);
+}
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}

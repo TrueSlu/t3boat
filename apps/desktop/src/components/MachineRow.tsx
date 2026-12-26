@@ -2,7 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MachineView, Size } from "../types";
 import {
   ACTIONS,
+  askedNote,
   canCancelLogin,
+  diskText,
   loginStep,
   machineKey,
   menuActions,
@@ -51,8 +53,6 @@ export function MachineRow({
   const primary = primaryAction(m);
   const detail = useDetail(m);
   const extra = menuActions(m, sizes);
-  // no agent is signed in there: those t3boat can sign in
-  const toSignIn = m.needsSignIn ? m.agents.filter((a) => a.canSignIn) : [];
   const [armed, arm] = useArmed(); // two-step confirm for the primary "Remove"
   // "Add a project…" picks from T3 Code's projects in the details view
   const menuAction = (a: MenuItem) => ("kind" in a ? onOpen?.(true) : onAction(a));
@@ -113,53 +113,9 @@ export function MachineRow({
           onDeleteAnyway={() => onAction(ACTIONS.deleteAnyway)}
           onKeep={onDismissDeleteError}
         />
-      ) : null}
-      {m.wakeError ? (
-        <div className="row-note is-danger" role="alert">
-          <span className="row-note-text">Couldn't wake: {m.wakeError}</span>
-          <button className="btn btn-link" disabled={!!pending} onClick={() => onAction(ACTIONS.retry)}>
-            {ACTIONS.retry.label}
-          </button>
-        </div>
-      ) : null}
-      {m.login ? (
-        <div className="row-note">
-          <Dots />
-          <span className="row-note-text">
-            <AgentName name={m.login.name} /> sign-in · {loginStep(m.login)}
-          </span>
-          {canCancelLogin(m.login) ? (
-            <button className="btn btn-link" onClick={onCancelLogin}>
-              Cancel
-            </button>
-          ) : null}
-        </div>
-      ) : m.id && m.state !== "missing" && toSignIn.length ? (
-        <div className="row-note">
-          <span className="row-note-text">
-            {toSignIn.length === 1 ? (
-              <>
-                <AgentName name={toSignIn[0].name} /> needs a sign-in
-              </>
-            ) : (
-              "No agent is signed in"
-            )}
-          </span>
-          {toSignIn.map((agent) => (
-            <button key={agent.instanceId} className="btn btn-link" disabled={!!pending} onClick={() => onLogin(signInTo(agent))}>
-              {toSignIn.length > 1 ? <AgentName name={agent.name} /> : "Sign in"}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {needsProject(m) && onOpen ? (
-        <div className="row-note">
-          <span className="row-note-text">No projects yet</span>
-          <button className="btn btn-link" onClick={() => onOpen(true)}>
-            Add one
-          </button>
-        </div>
-      ) : null}
+      ) : (
+        <Note m={m} busy={!!pending} onAction={onAction} onLogin={onLogin} onCancelLogin={onCancelLogin} onOpen={onOpen} />
+      )}
       {m.projects
         .filter((p) => p.status)
         .map((p) => (
@@ -172,6 +128,114 @@ export function MachineRow({
         ))}
     </li>
   );
+}
+
+/** The one thing about it that most needs the user; its details show the rest. */
+function Note({
+  m,
+  busy,
+  onAction,
+  onLogin,
+  onCancelLogin,
+  onOpen,
+}: Pick<Props, "onAction" | "onLogin" | "onCancelLogin" | "onOpen"> & { m: MachineView; busy: boolean }) {
+  if (m.wakeError) {
+    return (
+      <div className="row-note is-danger" role="alert">
+        <span className="row-note-text">Couldn't wake: {m.wakeError}</span>
+        {m.stuck ? null : (
+          <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
+            {ACTIONS.retry.label}
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (m.login) {
+    return (
+      <div className="row-note">
+        <Dots />
+        <span className="row-note-text">
+          <AgentName name={m.login.name} /> sign-in · {loginStep(m.login)}
+        </span>
+        {canCancelLogin(m.login) ? (
+          <button className="btn btn-link" onClick={onCancelLogin}>
+            Cancel
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+  if (!m.id || m.state === "missing") return null;
+  if (m.disk?.level === "critical") {
+    return (
+      <div className="row-note is-danger" role="alert">
+        <span className="row-note-text">{diskText(m.disk)}. Past that it can't wake again.</span>
+      </div>
+    );
+  }
+  if (m.asked) {
+    return (
+      <div className="row-note is-asked" role="status">
+        <span className="row-note-text">{askedNote(m)}</span>
+        <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.answer)}>
+          {ACTIONS.answer.label}
+        </button>
+      </div>
+    );
+  }
+  // no agent is signed in there: those t3boat can sign in
+  const toSignIn = m.needsSignIn ? m.agents.filter((a) => a.canSignIn) : [];
+  if (toSignIn.length) {
+    return (
+      <div className="row-note">
+        <span className="row-note-text">
+          {toSignIn.length === 1 ? (
+            <>
+              <AgentName name={toSignIn[0].name} /> needs a sign-in
+            </>
+          ) : (
+            "No agent is signed in"
+          )}
+        </span>
+        {toSignIn.map((agent) => (
+          <button key={agent.instanceId} className="btn btn-link" disabled={busy} onClick={() => onLogin(signInTo(agent))}>
+            {toSignIn.length > 1 ? <AgentName name={agent.name} /> : "Sign in"}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  if (m.paired && m.link.error && !m.link.on && !m.link.working) {
+    return (
+      <div className="row-note">
+        <span className="row-note-text" title={m.link.error}>
+          Agents here can't use it
+        </span>
+        <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.link)}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+  if (needsProject(m) && onOpen) {
+    return (
+      <div className="row-note">
+        <span className="row-note-text">No projects yet</span>
+        <button className="btn btn-link" onClick={() => onOpen(true)}>
+          Add one
+        </button>
+      </div>
+    );
+  }
+  if (m.disk?.level === "high") {
+    return (
+      <div className="row-note">
+        <span className="row-note-text">{diskText(m.disk)}</span>
+      </div>
+    );
+  }
+  return null;
 }
 
 const MENU_GAP = 4; // between button and menu
