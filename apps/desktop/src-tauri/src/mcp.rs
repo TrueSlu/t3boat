@@ -5,6 +5,7 @@
 
 use crate::app::App;
 use crate::machine::signin::Agent;
+use crate::machine::MachineRuntime;
 use crate::signin_page::{self, SignIn};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::State;
@@ -418,7 +419,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
                 bail!("agent must be claudeAgent or codex");
             };
             let m = app.machine(&machine)?;
-            crate::app::open_url(&signin_page::url(&m.id(), SignIn::Agent(agent)))?;
+            ask_to_sign_in(&m, SignIn::Agent(agent))?;
             let (agent, id, name) = (agent.name(), agent.instance_id(), m.record().name);
             format!(
                 "A page to sign {agent} in on {name} is open in the user's browser. It waits until they click Sign in \
@@ -427,7 +428,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         }
         Call::TurnOnConnect { machine } => {
             let m = app.machine(&machine)?;
-            crate::app::open_url(&signin_page::url(&m.id(), SignIn::Connect))?;
+            ask_to_sign_in(&m, SignIn::Connect)?;
             format!(
                 "A page to turn on T3 Connect for {} is open in the user's browser. It waits until they click Sign in there \
                  and approve, so ask them to. list_machines shows connect: true once other devices can reach it: the user \
@@ -476,6 +477,16 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             }
         }
     })
+}
+
+/// Opens the page that waits for the user, unless signing in can't work there.
+fn ask_to_sign_in(m: &MachineRuntime, what: SignIn) -> Result<()> {
+    if m.is_stuck()
+        && let Some(why) = m.wake_error()
+    {
+        bail!("{} can't wake: {why}", m.record().name);
+    }
+    crate::app::open_url(&signin_page::url(&m.id(), what))
 }
 
 /// A coding agent CLI that can use this server.
