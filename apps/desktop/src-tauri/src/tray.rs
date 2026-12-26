@@ -433,7 +433,7 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
 
 #[tauri::command]
 async fn create_machine(handle: AppHandle, ui: State<'_, Ui>, name: String, size: String, projects: Option<Vec<String>>) -> Res {
-    let created = ui.app()?.create_machine(&name, &size, projects.unwrap_or_default()).await.map(drop).map_err(err);
+    let created = ui.app()?.create_machine(&name, &size, projects.unwrap_or_default(), true).await.map(drop).map_err(err);
     if let Err(e) = &created {
         tell_if_hidden(&handle, &name, Err(e));
     }

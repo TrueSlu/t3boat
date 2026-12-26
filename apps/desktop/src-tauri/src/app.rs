@@ -641,7 +641,15 @@ impl App {
     }
 
     /// Creates a machine, then adds this computer's T3 projects `projects` (ids) to it.
-    pub async fn create_machine(self: &Arc<Self>, name: &str, size: &str, projects: Vec<String>) -> Result<Arc<MachineRuntime>> {
+    /// `ask`: T3 Code then asks the user to add it. Agents here need no such answer: they work on
+    /// it through its link.
+    pub async fn create_machine(
+        self: &Arc<Self>,
+        name: &str,
+        size: &str,
+        projects: Vec<String>,
+        ask: bool,
+    ) -> Result<Arc<MachineRuntime>> {
         if !valid_name(name) {
             bail!("machine names are 1-32 lowercase letters, digits or dashes, starting with a letter or digit");
         }
@@ -699,7 +707,7 @@ impl App {
             }
         });
         // The machine exists either way; its row still offers "Add to T3 Code".
-        if let Err(e) = self.pair(&machine) {
+        if ask && let Err(e) = self.pair(&machine) {
             self.shared.notify(format!("Couldn't open T3 Code for {name}"), format!("{e:#}; use Add to T3 Code"));
         }
         Ok(machine)

@@ -36,7 +36,9 @@ Address a machine by its name or id from list_machines. \
 add_project puts one of the user's projects on a machine, as T3 Code's own \"Add to another machine\" \
 does. A machine whose link.on is true in list_machines is also a linked environment of the user's T3 Code \
 (t3_environment_links lists it): work there with T3's own tools and that environmentId, e.g. delegate_task or \
-t3_thread_launch. link_machine links one that isn't.";
+t3_thread_launch. link_machine links one that isn't. \
+Before you finish on a machine, delete what you built or downloaded there and nobody needs: one whose disk \
+passes disk.limitGb can never wake again. Delete a machine you created for a task once its work is pushed.";
 
 pub fn url() -> String {
     format!("http://127.0.0.1:{MCP_PORT}/mcp")
@@ -195,9 +197,10 @@ fn tool_list() -> Value {
         ),
         tool(
             "create_machine",
-            "Creates a new remote machine with T3 Code on it. Takes about a minute. When it is ready, \
-             T3 Code asks the user whether to add it, naming only its address (http://localhost:<port>); \
-             tell the user which address that is and to confirm it there. \
+            "Creates a new remote machine with T3 Code on it. Takes about a minute. Agents on this computer \
+             can work on it once link.on is true in list_machines, with nothing for the user to confirm. No \
+             agent is signed in there yet: sign_in_agent, which the user must approve. add_to_t3 is for a user \
+             who wants to open it in T3 Code themselves. \
              `projects` (ids from list_projects) are then added to it as add_project does.",
             json!({
                 "name": { "type": "string", "description": "Unique machine name" },
@@ -321,7 +324,7 @@ fn tool_list() -> Value {
         tool(
             "delete_machine",
             "Permanently deletes a machine and everything on it, including work not pushed anywhere. Ask \
-             the user first. Refuses while an agent or build is working there; `discard: true` deletes \
+             the user first, unless you created it for your own task and its work is pushed. Refuses while an agent or build is working there; `discard: true` deletes \
              anyway and loses that work.",
             json!({ "machine": machine, "discard": { "type": "boolean", "description": "Delete even while work runs" } }),
             &["machine"],
@@ -334,8 +337,8 @@ impl Call {
     fn pending(&self) -> String {
         match self {
             Self::CreateMachine { name, .. } => format!(
-                "Creating {name}, about a minute. list_machines shows its progress. When it is ready, \
-                 T3 Code asks the user to add it, by the address list_machines gives."
+                "Creating {name}, about a minute. list_machines shows its progress; agents can work on it once \
+                 link.on is true there."
             ),
             Self::SignInAgent { machine, agent } => format!(
                 "The {agent} sign-in for {machine} is open in the browser; the user must click Authorize. \
@@ -378,12 +381,12 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
         Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs() }).to_string(),
         Call::CreateMachine { name, size, projects } => {
-            let m = app.create_machine(&name, size.as_deref().unwrap_or("default"), projects).await?;
+            let m = app.create_machine(&name, size.as_deref().unwrap_or("default"), projects, false).await?;
             let name = m.record().name;
             format!(
-                "Created {name} ({}). T3 Code now asks the user \"Add the backend at {}?\": tell them that is {name} and to confirm.",
-                m.id(),
-                m.address()
+                "Created {name} ({}). Agents can work on it once list_machines shows link.on; sign one in there first \
+                 (sign_in_agent). Delete it when its work is done and pushed.",
+                m.id()
             )
         }
         Call::ListProjects {} => serde_json::to_string(&app.local_projects().await?)?,
